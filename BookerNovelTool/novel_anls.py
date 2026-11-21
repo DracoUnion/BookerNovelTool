@@ -195,7 +195,7 @@ class BookAnalyzerOrchestrator:
     def save_report(self, output_path: str = "book_analysis_report.json") -> None:
         """保存最终报告。"""
         training_meta = None
-        if getattr(self.args, 'build_training_meta', False):
+        if not self.args.no_training_meta:
             training_meta = self._build_training_dataset_meta()
         report = BookAnalysisReport(
             book_meta=self.book_meta,
@@ -241,7 +241,7 @@ class BookAnalyzerOrchestrator:
         self._run_stage2()
         self.save_report(output_path)
         training_meta = None
-        if getattr(self.args, 'build_training_meta', False):
+        if not self.args.no_training_meta:
             training_meta = self._build_training_dataset_meta()
         return BookAnalysisReport(
             book_meta=self.book_meta,
@@ -283,7 +283,7 @@ def reg_subparser(subparsers):
     novel_anls_parser.add_argument("--book-title", default=None, help="书名")
     novel_anls_parser.add_argument("--author", default=None, help="作者名")
     novel_anls_parser.add_argument("--blurb", default=None, help="书籍简介")
-    novel_anls_parser.add_argument("--build-training-meta", action="store_true",
-        help="汇总章节级 training_sample 生成 training_dataset_meta")
+    novel_anls_parser.add_argument("-TM", "--no-training-meta", action="store_true",
+        help="不汇总章节级 training_sample 生成 training_dataset_meta")
     novel_anls_parser.add_argument("--license", default=None, help="来源作品授权状态")
     novel_anls_parser.set_defaults(func=novel_anls)
