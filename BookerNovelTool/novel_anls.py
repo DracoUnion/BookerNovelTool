@@ -276,7 +276,7 @@ def novel_anls(args):
 
 
 def reg_subparser(subparsers):
-    novel_anls_parser = subparsers.add_parser("novel-anls", help="分析 EPUB 小说")
+    novel_anls_parser = subparsers.add_parser("anls", help="分析 EPUB 小说")
     novel_anls_parser.add_argument("fname", help="EPUB 文件名")
     novel_anls_parser.add_argument("-t", "--threads", type=int, default=8, help="线程数")
     novel_anls_parser.add_argument("-mc", "--max-chapters", type=int, default=None, help="处理章节数上限")

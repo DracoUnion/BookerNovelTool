@@ -246,7 +246,7 @@ def write_novel(args):
 
 def reg_subparser(subparsers):
     write_novel_parser = subparsers.add_parser(
-        "write-novel", help="中文网文写作：从简介生成网文",
+        "write", help="中文网文写作：从简介生成网文",
     )
     write_novel_parser.add_argument("blurb", help="小说简介")
     write_novel_parser.add_argument("-o", "--out", default="novel", help="输出目录名（默认 novel）")
