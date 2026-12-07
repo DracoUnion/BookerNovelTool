@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""四档指标聚合管线。"""
+"""四档指标聚合管线。
 
+C/D 档为 LLM 指标，计算较慢；在每个指标前输出指标名称，
+并用 tqdm 进度条反馈整体计算进度（进度条写入 stderr，不干扰报告输出）。
+"""
+
+import logging
 from typing import Dict, Iterable, List, Optional, Set
+
+from tqdm import tqdm
 
 from . import (
     a_lexical, a_patterns, a_phonetic, a_punctuation, a_text_stats,
@@ -15,6 +22,15 @@ from . import (
     d_coref, d_description, d_dialogue, d_readability, d_rhetoric,
     d_scene, d_sentiment, d_similarity, d_topic, d_viewpoint,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _progress(names: List[str], tier_label: str) -> Iterable[str]:
+    """逐个指标先输出指标名称，并展示整体计算进度条。"""
+    for name in tqdm(names, desc=tier_label, unit="指标"):
+        logger.info(f"{tier_label}：计算指标 {name}")
+        yield name
 
 
 def _model_dump(value):
@@ -94,9 +110,10 @@ def compute_c(
         "narrative": agent.analyze_narrative,
         "style": agent.analyze_style,
     }
-    for name in enable:
-        if name not in calls or not budget.can_call():
-            continue
+    names = [name for name in calls if name in enable]
+    for name in _progress(names, "C 档 LLM 指标"):
+        if not budget.can_call():
+            break
         budget.consume()
         try:
             out[name] = _model_dump(calls[name](text))
@@ -129,9 +146,9 @@ def compute_d(
         "readability": d_readability.compute,
     }
     out = {}
-    for name, fn in fns.items():
-        if name not in enable:
-            continue
+    names = [name for name in fns if name in enable]
+    for name in _progress(names, "D 档级联指标"):
+        fn = fns[name]
         try:
             out[name] = _cascade_dump(fn(metrics_llm, text, budget, ctx))
         except Exception as error:
