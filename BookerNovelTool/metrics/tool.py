@@ -46,12 +46,13 @@ def _load_input(fname: str):
         return '\n\n'.join(chapters), chapters, titles
 
     if fname.endswith('.epub'):
-        chapters = [
+        items = [
             c for c in extract_text_from_epub(fname)
             if c and c.text
         ]
-        text = '\n\n'.join(c.text for c in chapters)
-        titles = [c.title for c in chapters]
+        chapters = [c.text for c in items]
+        text = '\n\n'.join(chapters)
+        titles = [c.title for c in items]
         return text, chapters, titles
 
     text = read_text(fname)
