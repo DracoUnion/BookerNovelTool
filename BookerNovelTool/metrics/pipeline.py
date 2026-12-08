@@ -6,13 +6,18 @@
 C/D 档为 LLM 指标，计算较慢；在每个指标/章前输出名称，
 并用 tqdm 进度条反馈整体计算进度（进度条写入 stderr，不干扰报告输出）。
 
-当 chapters_text 非空时，按章节在子线程中并发计算各档指标，
-最后再汇总为一份报告；单文本输入时保持原有的全文串行计算。
+并发策略（按计算密集度区分）：
+
+* A/B 档（规则/统计，jieba 分词为纯 Python CPU 密集）：按章在
+  `ProcessPoolExecutor` 子进程中并发，规避 GIL 并发开销。
+* C/D 档（LLM 调用，I/O 密集）：按章在 `ThreadPoolExecutor` 子线程中并发。
+
+最后再将各章结果汇总为一份报告；单文本（无章节）时保持全文串行计算。
 """
 
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Iterable, List, Optional, Set
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from tqdm import tqdm
 
@@ -29,7 +34,7 @@ from . import (
 
 logger = logging.getLogger(__name__)
 
-# 按章并发的默认线程数（LLM/重型指标为 I/O 密集，适度并发即可）
+# 按章并发的默认线程/进程数（LLM/重型指标为 I/O 密集，适度并发即可）
 DEFAULT_WORKERS = 4
 
 
@@ -122,7 +127,7 @@ def _merge_reports(reports: List[dict]) -> dict:
     return out
 
 
-# ──── 单章计算（在子线程中执行）────
+# ──── 单章计算（在子进程/子线程中执行）────
 
 
 def _ab_one_chapter(
@@ -136,7 +141,7 @@ def _ab_one_chapter(
     use_phonetic: bool,
     max_nlp_chars: Optional[int],
 ) -> dict:
-    """对单章计算全部 A+B 档指标。"""
+    """对单章计算全部 A+B 档指标（可 pickle，供进程池调用）。"""
     out: dict = {
         "a_text": a_text_stats.compute(chapter, [chapter]),
         "a_punct": a_punctuation.compute(chapter),
@@ -160,9 +165,14 @@ def _ab_one_chapter(
 
 
 def _c_one_chapter(
-    agent, chapter: str, budget: Budget, enable: Optional[Set[str]]
+    chapter: str,
+    title: Optional[str],
+    *,
+    agent,
+    budget: Budget,
+    enable: Optional[Set[str]],
 ) -> dict:
-    """对单章计算 C 档 LLM 语义指标。"""
+    """对单章计算 C 档 LLM 语义指标（线程池调用）。"""
     enable = enable or {"rhetoric", "description", "narrative", "style"}
     out: dict = {}
     calls = {
@@ -185,10 +195,15 @@ def _c_one_chapter(
 
 
 def _d_one_chapter(
-    metrics_llm, chapter: str, budget: Budget, ctx: Optional[dict],
+    chapter: str,
+    title: Optional[str],
+    *,
+    metrics_llm,
+    budget: Budget,
+    ctx: Optional[dict],
     enable: Optional[Set[str]],
 ) -> dict:
-    """对单章计算 D 档级联指标。"""
+    """对单章计算 D 档级联指标（线程池调用）。"""
     enable = enable or {
         "sentiment", "topic", "rhetoric", "coref", "viewpoint",
         "scene", "dialogue", "description", "readability",
@@ -219,13 +234,25 @@ def _d_one_chapter(
 # ──── 并发驱动 ────
 
 
-def _run_per_chapter(fn, chapters_text: List[str], titles: Optional[List[str]],
-                     workers: int, *args, **kwargs) -> List[Optional[dict]]:
-    """在子线程池中对每章并发执行 fn，返回按原始顺序排列的结果。"""
+def _run_per_chapter(
+    fn: Callable,
+    chapters_text: List[str],
+    titles: Optional[List[str]],
+    workers: Optional[int],
+    use_process: bool,
+    *args,
+    **kwargs,
+) -> List[Optional[dict]]:
+    """在子进程或子线程池中对每章并发执行 fn，返回按原始顺序排列的结果。
+
+    `use_process=True` 时使用 ProcessPoolExecutor（CPU 密集，规避 GIL）；
+    否则使用 ThreadPoolExecutor（I/O 密集 LLM 调用）。
+    """
     n = len(chapters_text)
     workers = max(1, min(workers or DEFAULT_WORKERS, n))
     results: List[Optional[dict]] = [None] * n
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    Executor = ProcessPoolExecutor if use_process else ThreadPoolExecutor
+    with Executor(max_workers=workers) as ex:
         futures = {}
         for i, chapter in enumerate(chapters_text):
             title = titles[i] if titles and i < len(titles) else None
@@ -256,11 +283,12 @@ def compute_ab(
 ) -> dict:
     """计算 A+B 档指标；重型 B 指标按开关启用。
 
-    chapters_text 非空时，按章在子线程中并发计算并汇总。
+    chapters_text 非空时，按章在 `ProcessPoolExecutor` 子进程中并发计算并汇总。
+    单文本时保持全文串行计算。
     """
     if chapters_text:
         results = _run_per_chapter(
-            _ab_one_chapter, chapters_text, titles, workers,
+            _ab_one_chapter, chapters_text, titles, workers, True,
             use_pos=use_pos, use_lexicon=use_lexicon,
             use_topic=use_topic, use_cohesion=use_cohesion,
             use_phonetic=use_phonetic, max_nlp_chars=max_nlp_chars,
@@ -300,15 +328,8 @@ def compute_c(
     enable: Optional[Set[str]] = None,
     workers: Optional[int] = None,
 ) -> dict:
-    """计算 C 档 LLM 语义指标。
-
-    chapters_text（在 agent 外部由编排器传入）非空时按章并发；
-    这里按约定：若 agent 持有 chapters 信息则并发，否则对全文串行。
-    为保持调用兼容，chapters 由 compute_report 通过 text 是否为单章列表判断。
-    """
+    """计算 C 档 LLM 语义指标（全文串行；按章并发见 compute_c_chapters）。"""
     enable = enable or {"rhetoric", "description", "narrative", "style"}
-    # 并发入口：当 text 实为章节列表时，由外层 compute_report 传 chapters；
-    # 这里保留对全文的串行行为，并发由 compute_report 统一分发。
     out = {}
     calls = {
         "rhetoric": agent.analyze_rhetoric,
@@ -335,10 +356,10 @@ def compute_c_chapters(
     enable: Optional[Set[str]] = None,
     workers: Optional[int] = None,
 ) -> dict:
-    """按章并发计算 C 档，再汇总。"""
+    """按章并发计算 C 档（线程池，LLM 调用 I/O 密集），再汇总。"""
     enable = enable or {"rhetoric", "description", "narrative", "style"}
     results = _run_per_chapter(
-        _c_one_chapter, chapters_text, None, workers,
+        _c_one_chapter, chapters_text, None, workers, False,
         agent, budget, enable,
     )
     return _merge_reports(results)
@@ -352,7 +373,7 @@ def compute_d(
     enable: Optional[Set[str]] = None,
     workers: Optional[int] = None,
 ) -> dict:
-    """计算 D 档规则 + LLM 级联指标。保留全文串行行为。"""
+    """计算 D 档规则 + LLM 级联指标（全文串行；按章并发见 compute_d_chapters）。"""
     enable = enable or {
         "sentiment", "topic", "rhetoric", "coref", "viewpoint",
         "scene", "dialogue", "description", "readability",
@@ -388,13 +409,13 @@ def compute_d_chapters(
     enable: Optional[Set[str]] = None,
     workers: Optional[int] = None,
 ) -> dict:
-    """按章并发计算 D 档，再汇总。"""
+    """按章并发计算 D 档（线程池，LLM 调用 I/O 密集），再汇总。"""
     enable = enable or {
         "sentiment", "topic", "rhetoric", "coref", "viewpoint",
         "scene", "dialogue", "description", "readability",
     }
     results = _run_per_chapter(
-        _d_one_chapter, chapters_text, None, workers,
+        _d_one_chapter, chapters_text, None, workers, False,
         metrics_llm, budget, ctx, enable,
     )
     return _merge_reports(results)
@@ -430,7 +451,11 @@ def compute_report(
 ) -> dict:
     """按档位生成完整评价报告。
 
-    chapters_text 非空时，A/B/C/D 四档均按章在子线程中并发计算并汇总。
+    chapters_text 非空时：
+      * A/B 档用 ProcessPoolExecutor 按章并发（CPU 密集，规避 GIL）；
+      * C/D 档用 ThreadPoolExecutor 按章并发（LLM 调用，I/O 密集）；
+      * 最后再汇总为一份报告。
+    单文本（无章节）时保持全文串行计算。
     """
     budget = budget or Budget()
     report = {}
