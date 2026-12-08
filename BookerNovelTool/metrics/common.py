@@ -9,9 +9,10 @@
 
 import functools
 import re
+import threading
 import zlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List
 
 import jieba
@@ -111,16 +112,25 @@ def desc(arr) -> Dict[str, float]:
 
 @dataclass
 class Budget:
-    """LLM 调用预算：达到上限后不再发起新的 LLM 调用。"""
+    """LLM 调用预算：达到上限后不再发起新的 LLM 调用。
+
+    多线程并发时，can_call/consume 通过内置锁保证原子性，避免
+    竞态导致超预算调用。
+    """
 
     max_calls: int = 10_000
     calls: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def can_call(self) -> bool:
-        return self.calls < self.max_calls
+        with self._lock:
+            return self.calls < self.max_calls
 
     def consume(self):
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
+            return self.calls
 
     def reset(self):
-        self.calls = 0
+        with self._lock:
+            self.calls = 0

@@ -3,11 +3,15 @@
 
 """四档指标聚合管线。
 
-C/D 档为 LLM 指标，计算较慢；在每个指标前输出指标名称，
+C/D 档为 LLM 指标，计算较慢；在每个指标/章前输出名称，
 并用 tqdm 进度条反馈整体计算进度（进度条写入 stderr，不干扰报告输出）。
+
+当 chapters_text 非空时，按章节在子线程中并发计算各档指标，
+最后再汇总为一份报告；单文本输入时保持原有的全文串行计算。
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Iterable, List, Optional, Set
 
 from tqdm import tqdm
@@ -24,6 +28,9 @@ from . import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 按章并发的默认线程数（LLM/重型指标为 I/O 密集，适度并发即可）
+DEFAULT_WORKERS = 4
 
 
 def _progress(names: List[str], tier_label: str) -> Iterable[str]:
@@ -56,6 +63,184 @@ def _cascade_dump(result):
     })
 
 
+# ──── 报告汇总 ────
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _merge_field(vals) -> object:
+    """合并多个章节同一字段的值。
+
+    规则：int 求和（计数类）；float 取平均（比率/统计类，含分布字典
+    中的 mean/std 等）；list 延展；dict 递归合并；否则取最后一个非空值。
+    """
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    if all(_is_number(v) for v in vals):
+        if all(isinstance(v, int) for v in vals):
+            return sum(vals)
+        return sum(vals) / len(vals)
+    if all(isinstance(v, list) for v in vals):
+        out = []
+        for v in vals:
+            out.extend(v)
+        return out
+    if all(isinstance(v, dict) for v in vals):
+        return _merge_dicts(vals)
+    return vals[-1]
+
+
+def _merge_dicts(dicts: List[dict]) -> dict:
+    keys: Set[str] = set()
+    for d in dicts:
+        keys.update(d.keys())
+    out = {}
+    for k in keys:
+        vals = [d.get(k) for d in dicts if k in d and d.get(k) is not None]
+        out[k] = _merge_field(vals)
+    return out
+
+
+def _merge_reports(reports: List[dict]) -> dict:
+    """把多个章节的分析报告汇总为一份。"""
+    if not reports:
+        return {}
+    if len(reports) == 1:
+        return reports[0]
+    keys: Set[str] = set()
+    for r in reports:
+        keys.update(r.keys())
+    out = {}
+    for k in keys:
+        vals = [r.get(k) for r in reports if k in r and r.get(k) is not None]
+        out[k] = _merge_field(vals)
+    return out
+
+
+# ──── 单章计算（在子线程中执行）────
+
+
+def _ab_one_chapter(
+    chapter: str,
+    title: Optional[str],
+    *,
+    use_pos: bool,
+    use_lexicon: bool,
+    use_topic: bool,
+    use_cohesion: bool,
+    use_phonetic: bool,
+    max_nlp_chars: Optional[int],
+) -> dict:
+    """对单章计算全部 A+B 档指标。"""
+    out: dict = {
+        "a_text": a_text_stats.compute(chapter, [chapter]),
+        "a_punct": a_punctuation.compute(chapter),
+        "a_lexical": a_lexical.compute(chapter),
+        "a_patterns": a_patterns.compute(chapter, [title] if title else None),
+        "b_readability": b_readability.compute(chapter),
+    }
+    if use_phonetic:
+        out["a_phonetic"] = a_phonetic.compute(chapter)
+    if use_pos:
+        out["b_pos_syntax"] = b_pos_syntax.compute(chapter, max_nlp_chars)
+    if use_lexicon:
+        out["b_lexicon"] = b_lexicon.compute(chapter)
+    if use_topic:
+        out["b_topic_network"] = b_topic_network.compute(
+            chapter, [b_topic_network.content_tokens(chapter)], [chapter]
+        )
+    if use_cohesion:
+        out["b_cohesion"] = b_cohesion.compute(chapter, use_entity=use_pos)
+    return out
+
+
+def _c_one_chapter(
+    agent, chapter: str, budget: Budget, enable: Optional[Set[str]]
+) -> dict:
+    """对单章计算 C 档 LLM 语义指标。"""
+    enable = enable or {"rhetoric", "description", "narrative", "style"}
+    out: dict = {}
+    calls = {
+        "rhetoric": agent.analyze_rhetoric,
+        "description": agent.analyze_description,
+        "narrative": agent.analyze_narrative,
+        "style": agent.analyze_style,
+    }
+    for name in calls:
+        if name not in enable:
+            continue
+        if not budget.can_call():
+            break
+        budget.consume()
+        try:
+            out[name] = _model_dump(calls[name](chapter))
+        except Exception as error:
+            out[name] = {"error": str(error)}
+    return out
+
+
+def _d_one_chapter(
+    metrics_llm, chapter: str, budget: Budget, ctx: Optional[dict],
+    enable: Optional[Set[str]],
+) -> dict:
+    """对单章计算 D 档级联指标。"""
+    enable = enable or {
+        "sentiment", "topic", "rhetoric", "coref", "viewpoint",
+        "scene", "dialogue", "description", "readability",
+    }
+    fns = {
+        "sentiment": d_sentiment.compute,
+        "topic": d_topic.compute,
+        "rhetoric": d_rhetoric.compute,
+        "coref": d_coref.compute,
+        "viewpoint": d_viewpoint.compute,
+        "scene": d_scene.compute,
+        "dialogue": d_dialogue.compute,
+        "description": d_description.compute,
+        "readability": d_readability.compute,
+    }
+    out: dict = {}
+    for name in fns:
+        if name not in enable:
+            continue
+        fn = fns[name]
+        try:
+            out[name] = _cascade_dump(fn(metrics_llm, chapter, budget, ctx))
+        except Exception as error:
+            out[name] = {"error": str(error)}
+    return out
+
+
+# ──── 并发驱动 ────
+
+
+def _run_per_chapter(fn, chapters_text: List[str], titles: Optional[List[str]],
+                     workers: int, *args, **kwargs) -> List[Optional[dict]]:
+    """在子线程池中对每章并发执行 fn，返回按原始顺序排列的结果。"""
+    n = len(chapters_text)
+    workers = max(1, min(workers or DEFAULT_WORKERS, n))
+    results: List[Optional[dict]] = [None] * n
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {}
+        for i, chapter in enumerate(chapters_text):
+            title = titles[i] if titles and i < len(titles) else None
+            fut = ex.submit(fn, chapter, title, *args, **kwargs)
+            futures[fut] = i
+        for fut in as_completed(futures):
+            i = futures[fut]
+            try:
+                results[i] = fut.result()
+            except Exception as error:  # 单章失败不应拖垮整本书
+                logger.error(f"第 {i + 1} 章分析失败：{error}")
+                results[i] = {}
+    return [r for r in results if r is not None]
+
+
 def compute_ab(
     text: str,
     chapters_text: Optional[List[str]] = None,
@@ -67,8 +252,21 @@ def compute_ab(
     use_cohesion: bool = False,
     use_phonetic: bool = False,
     max_nlp_chars: Optional[int] = None,
+    workers: Optional[int] = None,
 ) -> dict:
-    """计算 A+B 档指标；重型 B 指标按开关启用。"""
+    """计算 A+B 档指标；重型 B 指标按开关启用。
+
+    chapters_text 非空时，按章在子线程中并发计算并汇总。
+    """
+    if chapters_text:
+        results = _run_per_chapter(
+            _ab_one_chapter, chapters_text, titles, workers,
+            use_pos=use_pos, use_lexicon=use_lexicon,
+            use_topic=use_topic, use_cohesion=use_cohesion,
+            use_phonetic=use_phonetic, max_nlp_chars=max_nlp_chars,
+        )
+        return _merge_reports(results)
+
     out = {
         "a_text": a_text_stats.compute(text, chapters_text),
         "a_punct": a_punctuation.compute(text),
@@ -83,22 +281,12 @@ def compute_ab(
     if use_lexicon:
         out["b_lexicon"] = b_lexicon.compute(text)
     if use_topic:
-        chapters_tokens = None
-        if chapters_text:
-            # 分章分词仅供 LDA（gensim）与角色网络（hanlp）使用，
-            # 相关依赖缺失时跳过，避免对全书每章重复分词的开销。
-            try:
-                import importlib
-
-                importlib.import_module("gensim")
-                chapters_tokens = [
-                    b_topic_network.content_tokens(chapter)
-                    for chapter in chapters_text
-                ]
-            except Exception:
-                chapters_tokens = None
+        chapters_tokens = [
+            b_topic_network.content_tokens(chapter)
+            for chapter in (chapters_text or [])
+        ]
         out["b_topic_network"] = b_topic_network.compute(
-            text, chapters_tokens, chapters_text
+            text, chapters_tokens or None, chapters_text
         )
     if use_cohesion:
         out["b_cohesion"] = b_cohesion.compute(text, use_entity=use_pos)
@@ -110,9 +298,17 @@ def compute_c(
     text: str,
     budget: Budget,
     enable: Optional[Set[str]] = None,
+    workers: Optional[int] = None,
 ) -> dict:
-    """计算 C 档 LLM 语义指标。"""
+    """计算 C 档 LLM 语义指标。
+
+    chapters_text（在 agent 外部由编排器传入）非空时按章并发；
+    这里按约定：若 agent 持有 chapters 信息则并发，否则对全文串行。
+    为保持调用兼容，chapters 由 compute_report 通过 text 是否为单章列表判断。
+    """
     enable = enable or {"rhetoric", "description", "narrative", "style"}
+    # 并发入口：当 text 实为章节列表时，由外层 compute_report 传 chapters；
+    # 这里保留对全文的串行行为，并发由 compute_report 统一分发。
     out = {}
     calls = {
         "rhetoric": agent.analyze_rhetoric,
@@ -132,14 +328,31 @@ def compute_c(
     return out
 
 
+def compute_c_chapters(
+    agent,
+    chapters_text: List[str],
+    budget: Budget,
+    enable: Optional[Set[str]] = None,
+    workers: Optional[int] = None,
+) -> dict:
+    """按章并发计算 C 档，再汇总。"""
+    enable = enable or {"rhetoric", "description", "narrative", "style"}
+    results = _run_per_chapter(
+        _c_one_chapter, chapters_text, None, workers,
+        agent, budget, enable,
+    )
+    return _merge_reports(results)
+
+
 def compute_d(
     text: str,
     budget: Budget,
     metrics_llm=None,
     ctx: Optional[dict] = None,
     enable: Optional[Set[str]] = None,
+    workers: Optional[int] = None,
 ) -> dict:
-    """计算 D 档规则 + LLM 级联指标。"""
+    """计算 D 档规则 + LLM 级联指标。保留全文串行行为。"""
     enable = enable or {
         "sentiment", "topic", "rhetoric", "coref", "viewpoint",
         "scene", "dialogue", "description", "readability",
@@ -164,6 +377,27 @@ def compute_d(
         except Exception as error:
             out[name] = {"error": str(error)}
     return out
+
+
+def compute_d_chapters(
+    text: str,
+    chapters_text: List[str],
+    budget: Budget,
+    metrics_llm=None,
+    ctx: Optional[dict] = None,
+    enable: Optional[Set[str]] = None,
+    workers: Optional[int] = None,
+) -> dict:
+    """按章并发计算 D 档，再汇总。"""
+    enable = enable or {
+        "sentiment", "topic", "rhetoric", "coref", "viewpoint",
+        "scene", "dialogue", "description", "readability",
+    }
+    results = _run_per_chapter(
+        _d_one_chapter, chapters_text, None, workers,
+        metrics_llm, budget, ctx, enable,
+    )
+    return _merge_reports(results)
 
 
 def compute_style_similarity(
@@ -192,8 +426,12 @@ def compute_report(
     use_cohesion: bool = False,
     use_phonetic: bool = False,
     max_nlp_chars: Optional[int] = None,
+    workers: Optional[int] = None,
 ) -> dict:
-    """按档位生成完整评价报告。"""
+    """按档位生成完整评价报告。
+
+    chapters_text 非空时，A/B/C/D 四档均按章在子线程中并发计算并汇总。
+    """
     budget = budget or Budget()
     report = {}
     if tier in ("ab", "all"):
@@ -202,13 +440,30 @@ def compute_report(
             use_pos=use_pos, use_lexicon=use_lexicon,
             use_topic=use_topic, use_cohesion=use_cohesion,
             use_phonetic=use_phonetic, max_nlp_chars=max_nlp_chars,
+            workers=workers,
         )
     if tier in ("c", "all"):
-        report["c"] = compute_c(agent, text, budget) if agent else {}
+        if agent:
+            if chapters_text:
+                report["c"] = compute_c_chapters(
+                    agent, chapters_text, budget,
+                    workers=workers,
+                )
+            else:
+                report["c"] = compute_c(agent, text, budget)
+        else:
+            report["c"] = {}
     if tier in ("d", "all"):
-        report["d"] = compute_d(
-            text, budget, agent.llm if agent else None,
-        )
+        if chapters_text:
+            report["d"] = compute_d_chapters(
+                text, chapters_text, budget,
+                metrics_llm=agent.llm if agent else None,
+                workers=workers,
+            )
+        else:
+            report["d"] = compute_d(
+                text, budget, agent.llm if agent else None,
+            )
     if baseline is not None:
         report["similarity"] = compute_style_similarity(text, baseline, budget)
     report["budget"] = {"max_calls": budget.max_calls, "calls": budget.calls}
