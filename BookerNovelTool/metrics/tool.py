@@ -103,6 +103,7 @@ class MetricsOrchestrator:
             use_topic=not self.args.no_topic,
             use_cohesion=not self.args.no_cohesion,
             use_phonetic=not self.args.no_phonetic,
+            max_nlp_chars=getattr(self.args, 'max_chars', None),
         )
 
     @staticmethod
@@ -150,7 +151,7 @@ def reg_subparser(subparsers: argparse._SubParsersAction):
     parser.add_argument("--budget", type=int, default=5000,
                         help="LLM 调用预算上限（默认 5000）")
     parser.add_argument("--max-chars", type=int, default=4000,
-                        help="单次 LLM 调用截取的文本长度（默认 4000）")
+                        help="单次 LLM 调用/hanlp 截取的文本长度（默认 4000）")
     parser.add_argument("--baseline", default=None,
                         help="用于风格相似度对比的基准文本文件")
     parser.add_argument("--no-pos", action="store_true",
@@ -162,5 +163,9 @@ def reg_subparser(subparsers: argparse._SubParsersAction):
     parser.add_argument("--no-cohesion", action="store_true",
                         help="跳过 B 档衔接连贯（hanlp）")
     parser.add_argument("--no-phonetic", action="store_true",
-                        help="跳过 A 档语音特征（pypinyin）")
+                        help="跳过 A 档语音特征（pypinyin，长文本下最耗时）")
+    parser.add_argument("-ST", "--no-stream", action="store_true",
+                        help="关闭 C/D 档 LLM 流式输出（与思考模型配合更稳定）")
+    parser.add_argument("-TN", "--no-think", action="store_true",
+                        help="关闭 C/D 档 LLM 思考模式，避免解析为空")
     parser.set_defaults(func=metrics)

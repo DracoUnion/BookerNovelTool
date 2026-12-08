@@ -83,12 +83,22 @@ def compute_ab(
     if use_lexicon:
         out["b_lexicon"] = b_lexicon.compute(text)
     if use_topic:
-        chapters_tokens = [
-            b_topic_network.content_tokens(chapter)
-            for chapter in (chapters_text or [])
-        ]
+        chapters_tokens = None
+        if chapters_text:
+            # 分章分词仅供 LDA（gensim）与角色网络（hanlp）使用，
+            # 相关依赖缺失时跳过，避免对全书每章重复分词的开销。
+            try:
+                import importlib
+
+                importlib.import_module("gensim")
+                chapters_tokens = [
+                    b_topic_network.content_tokens(chapter)
+                    for chapter in chapters_text
+                ]
+            except Exception:
+                chapters_tokens = None
         out["b_topic_network"] = b_topic_network.compute(
-            text, chapters_tokens or None, chapters_text
+            text, chapters_tokens, chapters_text
         )
     if use_cohesion:
         out["b_cohesion"] = b_cohesion.compute(text, use_entity=use_pos)

@@ -24,6 +24,10 @@ COMMON = set(
     "三小军二无同么经法当起与好看学进种将还分此心前面又定见只主没公从"
 )
 
+# pypinyin lazy_pinyin 逐字查表转拼音，对长文本极慢；
+# 语音统计只对文本前 PHONETIC_MAX_CHARS 字符采样，生僻字比例仍对全文计算。
+PHONETIC_MAX_CHARS = 20000
+
 
 def rare_char_ratio(text: str) -> float:
     """生僻字比例（不在常用字表中的汉字占比）。"""
@@ -43,8 +47,11 @@ def pinyin_lazy(chars: str) -> List[str]:
         return []
 
 
-def phonetic_stats(text: str) -> dict:
-    """声调分布、押韵密度、平均拼音长度。"""
+def phonetic_stats(text: str, sampled: bool = False) -> dict:
+    """声调分布、押韵密度、平均拼音长度。
+
+    `sampled` 标记输入是否已被截断采样（见 PHONETIC_MAX_CHARS）。
+    """
     if not HAS_PINYIN:
         return {"available": False}
     chars = [c for c in text if CJK.match(c)]
@@ -67,15 +74,23 @@ def phonetic_stats(text: str) -> dict:
     rhyme = sum(1 for i in range(len(ends) - 1) if ends[i] == ends[i + 1])
     return {
         "available": True,
+        "sampled": sampled,
+        "sampled_chars": len(chars),
         "tone_dist": {k: v / n for k, v in tone_cnt.items()},
         "avg_pinyin_len": sum(len(t) for t in tones) / n,
         "rhyme_adjacent_ratio": rhyme / max(len(ends) - 1, 1),
     }
 
 
-def compute(text: str) -> dict:
-    """A 档语音指标。"""
+def compute(text: str, max_chars: int = PHONETIC_MAX_CHARS) -> dict:
+    """A 档语音指标。
+
+    拼音转换（pypinyin）只对文本前 `max_chars` 字符采样，避免长文本卡顿；
+    生僻字比例仍对全文计算。
+    """
+    sampled = len(text) > max_chars
+    sample = text[:max_chars] if sampled else text
     return {
-        "phonetic": phonetic_stats(text),
+        "phonetic": phonetic_stats(sample, sampled=sampled),
         "rare_char_ratio": rare_char_ratio(text),
     }

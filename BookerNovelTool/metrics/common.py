@@ -7,6 +7,7 @@
 在各模块内部按需导入，缺失时相应指标优雅降级。
 """
 
+import functools
 import re
 import zlib
 from collections import Counter
@@ -49,8 +50,9 @@ def split_clauses(sent: str) -> List[str]:
     return [c for c in CLAUSE_SPLIT.split(sent) if c.strip()]
 
 
+@functools.lru_cache(maxsize=16)
 def tokenize(text: str) -> List[str]:
-    """结巴分词，去除空白 token。"""
+    """结巴分词，去除空白 token（同一长文本在一次运行内只分词一次）。"""
     return [t for t in jieba.lcut(text) if t.strip()]
 
 
