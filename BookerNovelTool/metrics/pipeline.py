@@ -167,7 +167,6 @@ def _ab_one_chapter(
 def _c_one_chapter(
     chapter: str,
     title: Optional[str],
-    *,
     agent,
     budget: Budget,
     enable: Optional[Set[str]],
@@ -197,7 +196,6 @@ def _c_one_chapter(
 def _d_one_chapter(
     chapter: str,
     title: Optional[str],
-    *,
     metrics_llm,
     budget: Budget,
     ctx: Optional[dict],
