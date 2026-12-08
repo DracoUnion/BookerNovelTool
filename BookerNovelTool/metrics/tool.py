@@ -132,8 +132,15 @@ class MetricsOrchestrator:
         self.save()
 
 
+def _default_output(fname: str) -> str:
+    """默认输出文件：{原文件名}_metrics_report.json。"""
+    return path.splitext(path.basename(fname))[0] + "_metrics_report.json"
+
+
 def metrics(args):
     """metrics 子命令入口函数。"""
+    if not getattr(args, 'output', None):
+        args.output = _default_output(args.fname)
     MetricsOrchestrator(args).run()
 
 
@@ -142,8 +149,8 @@ def reg_subparser(subparsers: argparse._SubParsersAction):
         "metrics", help="小说风格/质量评价指标（A/B/C/D 四档）",
     )
     parser.add_argument("fname", help="文本/EPUB 文件，或章节文本目录")
-    parser.add_argument("-o", "--output", default="metrics_report.json",
-                        help="报告输出路径（默认 metrics_report.json）")
+    parser.add_argument("-o", "--output", default=None,
+                        help="报告输出路径（默认 {原文件名}_metrics_report.json）")
     parser.add_argument("-a", "--asset-dir", default=".metrics_cache",
                         help="LLM 结果缓存目录（默认 .metrics_cache）")
     parser.add_argument("--tier", choices=("ab", "c", "d", "all"), default="all",

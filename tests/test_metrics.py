@@ -7,7 +7,7 @@ from argparse import Namespace
 
 from ebooklib import epub
 
-from BookerNovelTool.metrics.tool import MetricsOrchestrator
+from BookerNovelTool.metrics.tool import MetricsOrchestrator, _default_output
 
 
 def _make_epub(path: str) -> None:
@@ -52,6 +52,13 @@ def test_metrics_epub_offline():
     assert chapter['chapter_char']['mean'] > 0
     assert 'chapter_len_hist' in chapter
     print('metrics epub offline OK:', chapter)
+
+
+def test_default_output_naming():
+    """默认输出文件应为 {原文件名}_metrics_report.json。"""
+    assert _default_output('/a/b/测试书.epub') == '测试书_metrics_report.json'
+    assert _default_output('notes.txt') == 'notes_metrics_report.json'
+    assert _default_output('dir') == 'dir_metrics_report.json'
 
 
 if __name__ == '__main__':
