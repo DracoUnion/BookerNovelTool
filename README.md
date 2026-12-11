@@ -156,6 +156,31 @@ novel-tool metrics chapters/ --budget 500
 
 说明：新增依赖 `numpy`、`jieba`；`hanlp`、`gensim`、`networkx`、`pypinyin`、`sentence-transformers` 为可选增强，缺失时相关指标自动降级并在报告中标记。
 
+### 小说改编游戏（game）
+
+把一部小说（原文/拆文库/写作工程）经**固定七阶段 LLM 管线**改编为忠于原著的游戏设计、构建与验收文档包（不实际编码或盲玩实跑）：
+
+```bash
+novel-tool game book.txt -o adaptation
+```
+
+七阶段依次产出（镜像 `novel-to-game` 技能工作区布局）：
+需求确认 → `PRODUCT_BRIEF.md`，拆书 → `analysis/SOURCE_BIBLE.md`，概念选型 → `concepts/CONCEPT.md`，
+玩法/叙事 → `design/GAME_DESIGN.md`，美术/视听 → `design/ART_DIRECTION.md`，
+构建方案 → `build/BUILD_BRIEF.md`，验收方案 → `qa/PLAYTEST_PLAN.md`；另有 `_progress.md` 与 `game_state.json`（各阶段缓存键含上游指纹，上游变更则下游缓存自动失效，可续跑）。
+
+建议加上 `-ST -TN` 关闭流式输出与思考模式，避免结构化 JSON 解析失败。
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `novel` | 原著文本或拆文库文件路径（UTF-8） | 必填 |
+| `-o, --output` | 工作区目录 | `<原著所在目录>/<书名>_game` |
+| `--title` | 原著名称 | 文件名 |
+| `--language` | 原著语言 | 模型推断并跟随对话语言 |
+| `--source-type` | 来源类型 `raw_text`/`breakdown_lib`/`writing_project` | `raw_text` |
+| `--up-to` | 执行到该阶段后停止 `brief`/`analyze`/`concept`/`design`/`art`/`build`/`qa` | `qa`（全部） |
+| `--resume` | 从 `game_state.json` 恢复上游状态并续接未完成阶段 | 关闭 |
+
 ### 小说转文字游戏（comic）
 
 把一本小说转化为可玩的状态化文字游戏：先离线解构出世界书（角色、地点、物品、规则）与初始状态，再进入对话式运行时，玩家输入行动，LLM 以角色口吻叙事，Python 侧严格维护世界状态（位置、背包、关系、标志）：
@@ -173,8 +198,10 @@ novel-tool comic book.txt -o game
 | `novel` | 小说文本文件路径（UTF-8） | 必填 |
 | `-o, --output` | 输出目录 | `<小说所在目录>/<书名>_game` |
 | `--extract-only` | 仅执行离线资产抽取，不进入游戏运行时 | 关闭 |
+| `--approve-worldbook` | 抽取世界书后暂停，等待人工确认再初始化运行时 | 关闭 |
+| `--resume` | 从已保存的 `final_state.json` 恢复上一局状态并继续 | 关闭 |
 
-输出：`worldbook.json`（世界书）、`initial_state.json`（初始状态）、`final_state.json`（最终运行时状态）。
+输出：`worldbook.json`（世界书）、`initial_state.json`（初始状态）、`final_state.json`（最终运行时状态）、`comic-state.json`（审核锁状态标记，记录 `extracted / state_initialized / running / finished` 阶段，供 `--resume` 与下一步指令使用）。
 
 ### 小说解构与文字游戏运行时（gal-parse / gal-play）
 
@@ -236,6 +263,7 @@ novel-tool write-novel -h
 novel-tool gts-fiction -h
 novel-tool novel-anls -h
 novel-tool metrics -h
+novel-tool game -h
 novel-tool comic -h
 ```
 
