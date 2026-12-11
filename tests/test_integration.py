@@ -11,7 +11,7 @@ from BookerNovelTool.comic_models import (
     AdaptPlan, AliasCandidate, BiblesBundle, BindManifest, BriefsBundle,
     CharacterBible, CharCard, ChapSlice, ImageTask, ImageTaskList, KeyScene,
     LetteringPlan, Line, Page, PageBrief, Panel, PanelScript, PageLettering,
-    StoryBible, TextBox, VisualBible,
+    PortraitTask, PortraitTaskList, StoryBible, TextBox, VisualBible,
 )
 from BookerNovelTool.gts_fiction import GtsFictionOrchestrator
 from BookerNovelTool.util import write_text
@@ -171,6 +171,12 @@ def _mock_agent(orc, fx):
     a = orc.agent
     a.adapt = lambda title, text: plan
     a.bible = lambda plan_, text: bibles
+    a.portrait = lambda plan_, bibles_: PortraitTaskList(characters=[
+        PortraitTask(char_id=c.id, name=c.name, l1_prompt=c.l1_prompt,
+                     portrait_prompt='正面全身参考卡，无文字',
+                     backend='none', negative='文字、对白、水印、logo',
+                     reference_locks=[])
+        for c in bibles_.characters.characters])
     a.panels = lambda plan_, bibles_, ep, slice_, fp='': panels
     a.briefs = lambda plan_, bibles_, panels_, ep, fp='': briefs
     a.image = lambda briefs_, ep, fp='': image
@@ -187,10 +193,11 @@ def test_comic_pipeline():
     orc = ComicOrchestrator(args)
     _mock_agent(orc, _comic_fixtures())
     orc.run()
-    for rel in ['adapt.json', 'bible.json', 'panels/ep001.json',
+    for rel in ['source/manifest.json', 'adapt.json', 'bible.json',
+                'portraits/portrait-tasks.json', 'panels/ep001.json',
                 'panels/ep001.coverage.json', 'briefs/ep001.json',
                 'image/image-tasks.json', 'lettering/ep001.json',
-                'bind/MANIFEST.json', 'state.json']:
+                'compose/ep001.json', 'bind/MANIFEST.json', 'state.json']:
         assert os.path.isfile(path.join(args.output, rel)), rel
     print('comic pipeline OK; files:', sorted(os.listdir(args.output)))
 
@@ -276,30 +283,42 @@ def test_comic_panel_backfill():
 
 
 def test_comic_gate():
-    """gate 模式：bible 未获人工确认则停在 bible；--approve 放行后继续。"""
+    """gate 模式：权利门禁（adapt 后）+ 审批门禁（bible/panels）。"""
     work = tempfile.mkdtemp()
     novel = path.join(work, 'novel.txt')
     write_text(novel, '正文')
-    out = path.join(work, 'comic')
     fx = _comic_fixtures()
+    state_of = lambda out: json.loads(
+        open(path.join(out, 'state.json'), encoding='utf8').read())
 
-    # 第一次：gate 且不 approve → 停在 bible，不产 panels
-    args1 = make_args(novel=novel, output=out, up_to='bind', gate=True)
-    orc1 = ComicOrchestrator(args1)
+    # 第 0 步：gate 且无权利/审批 → 停在权利门禁（adapt 后），未产 bible
+    out0 = path.join(work, 'gate0')
+    orc0 = ComicOrchestrator(make_args(novel=novel, output=out0,
+                                       up_to='bind', gate=True))
+    _mock_agent(orc0, fx)
+    orc0.run()
+    assert not os.path.isfile(path.join(out0, 'bible.json')), '未清权利不应进 bible'
+    assert '权利门禁' in state_of(out0)['next_hint'], state_of(out0)
+
+    # 第 1 步：gate + 声明权利（清权利门禁）→ 停在 bible 审批门禁
+    out1 = path.join(work, 'gate1')
+    orc1 = ComicOrchestrator(make_args(novel=novel, output=out1,
+                                       up_to='bind', gate=True,
+                                       rights='private_experiment'))
     _mock_agent(orc1, fx)
     orc1.run()
-    assert not os.path.isfile(path.join(out, 'panels/ep001.json')), '未审批不应产出下游'
-    assert os.path.isfile(path.join(out, 'bible.json'))
-    state = json.loads(open(path.join(out, 'state.json'), encoding='utf8').read())
-    assert '审批' in state['next_hint'] or 'approve' in state['next_hint'], state['next_hint']
+    assert os.path.isfile(path.join(out1, 'bible.json'))
+    assert not os.path.isfile(path.join(out1, 'panels/ep001.json')), '未审批不应产出下游'
+    assert '审批' in state_of(out1)['next_hint'], state_of(out1)
 
-    # 第二次：gate + --approve all → 放行门禁，跑完到 bind
-    args2 = make_args(novel=novel, output=out, up_to='bind', gate=True, approve='all')
-    orc2 = ComicOrchestrator(args2)
+    # 第 2 步：gate + --approve all → 放行全部门禁，跑完到 bind
+    out2 = path.join(work, 'gate2')
+    orc2 = ComicOrchestrator(make_args(novel=novel, output=out2,
+                                       up_to='bind', gate=True, approve='all'))
     _mock_agent(orc2, fx)
     orc2.run()
-    assert os.path.isfile(path.join(out, 'panels/ep001.json'))
-    assert os.path.isfile(path.join(out, 'bind/MANIFEST.json'))
+    assert os.path.isfile(path.join(out2, 'panels/ep001.json'))
+    assert os.path.isfile(path.join(out2, 'bind/MANIFEST.json'))
     print('comic gate OK')
 
 

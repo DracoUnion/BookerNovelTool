@@ -19,13 +19,15 @@ import json_repair
 from pydantic import BaseModel, parse_obj_as
 
 from .comic_models import (
-    AdaptPlan, AliasCandidate, BiblesBundle, BindManifest, BriefsBundle,
-    BriefValidation, CharCard, CoverageReport, ImageTaskList, LetteringPlan,
-    PanelScript, PanelValidation,
+    AdaptPlan, AdaptValidation, AliasCandidate, BiblesBundle, BindManifest,
+    BindValidation, BibleValidation, BriefsBundle, BriefValidation, CharCard,
+    CoverageReport, ImageTaskList, ImageValidation, LetteringPlan,
+    LetterValidation, PanelScript, PanelValidation, PortraitTaskList,
+    PortraitValidation,
 )
 from .comic_pmt import (
     ADAPT_PMT, BIND_PMT, BIBLE_PMT, BRIEFS_PMT, IMAGE_PMT, LETTER_PMT,
-    PANELS_PMT,
+    PANELS_PMT, PORTRAIT_PMT,
 )
 from .openai import OpenAIClient
 from .util import (
@@ -82,21 +84,138 @@ class ComicAgent:
 
     # ── 阶段 1：速览原著与定案 ───────────────────────────
 
-    def adapt(self, novel_title: str, novel_text: str) -> AdaptPlan:
-        return self._call_phase(
-            ADAPT_PMT, AdaptPlan, 'adapt',
-            input_fingerprint=md5(novel_text),
-            novel_title=novel_title, novel_text=novel_text,
-        )
+    @staticmethod
+    def _validate_adapt(plan: AdaptPlan) -> AdaptValidation:
+        """确定性校验定案：体量/切章/改编计划/权利模式齐备。"""
+        issues: List[str] = []
+        if not plan.target_finish.strip():
+            issues.append('target_finish 为空')
+        if plan.episode_count < 1:
+            issues.append('episode_count 须 >= 1')
+        if plan.pages_per_episode < 1:
+            issues.append('pages_per_episode 须 >= 1')
+        if not plan.adaptation_plan.strip():
+            issues.append('adaptation_plan 为空')
+        if not plan.source_provenance.strip():
+            issues.append('source_provenance 为空')
+        if not plan.chapters:
+            issues.append('chapters 为空，未切出任何章节切片')
+        else:
+            for i, c in enumerate(plan.chapters):
+                if not c.source_span.strip():
+                    issues.append(f'chapters[{i}] 缺少 source_span 出处')
+        return AdaptValidation(valid=not issues, issues=issues)
+
+    def adapt(
+        self, novel_title: str, novel_text: str, max_fix: int = 3,
+    ) -> AdaptPlan:
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                ADAPT_PMT, AdaptPlan, 'adapt',
+                input_fingerprint=md5(novel_text),
+                novel_title=novel_title, novel_text=novel_text,
+                repair=repair,
+            )
+            last = self._validate_adapt(res)
+            if last.valid:
+                return res
+            repair = '定案校验未通过，请修复后重新输出 AdaptPlan：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'定案经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
 
     # ── 阶段 2：三圣经 + 别名审查 ─────────────────────────
 
-    def bible(self, plan: AdaptPlan, novel_text: str) -> BiblesBundle:
-        return self._call_phase(
-            BIBLE_PMT, BiblesBundle, 'bible',
-            input_fingerprint=md5(novel_text),
-            plan=plan, novel_text=novel_text,
-        )
+    @staticmethod
+    def _validate_bible(bibles: BiblesBundle) -> BibleValidation:
+        """确定性校验三圣经：视觉圣经单一源非空、每角色有 id+L1、别名处置合法。"""
+        issues: List[str] = []
+        if not bibles.story.core_drive.strip():
+            issues.append('故事圣经 core_drive 为空')
+        vis = bibles.visual
+        for f in ('style_statement', 'palette', 'line_work', 'aspect'):
+            if not getattr(vis, f, '').strip():
+                issues.append(f'视觉圣经 {f} 为空（单一源缺失）')
+        for c in bibles.characters.characters:
+            if not c.id.strip():
+                issues.append('存在无 id 的角色卡')
+            elif not c.l1_prompt.strip():
+                issues.append(f'角色 {c.id} 缺少 L1 外观硬描述')
+        for a in list(bibles.alias_review) + list(bibles.characters.alias_review):
+            if a.action not in ('pending', 'merged', 'dismissed'):
+                issues.append(f'别名 {a.alias} 处置 {a.action} 非法')
+        return BibleValidation(valid=not issues, issues=issues)
+
+    def bible(
+        self, plan: AdaptPlan, novel_text: str, max_fix: int = 3,
+    ) -> BiblesBundle:
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                BIBLE_PMT, BiblesBundle, 'bible',
+                input_fingerprint=md5(novel_text),
+                plan=plan, novel_text=novel_text, repair=repair,
+            )
+            last = self._validate_bible(res)
+            if last.valid:
+                return res
+            repair = '三圣经校验未通过，请修复后重新输出 BiblesBundle：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'三圣经经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
+
+    # ── 阶段 2b：L2 立绘/参考卡任务 ───────────────────────
+
+    @staticmethod
+    def _validate_portrait(tasks: PortraitTaskList, bibles: BiblesBundle) -> PortraitValidation:
+        """确定性校验立绘任务：char_id 须在角色圣经、提示词非空、负向排除文字。"""
+        issues: List[str] = []
+        known = {c.id for c in bibles.characters.characters}
+        seen = set()
+        for t in tasks.characters:
+            if t.char_id not in known:
+                issues.append(f'立绘任务引用了未知角色 {t.char_id}')
+            elif t.char_id in seen:
+                issues.append(f'角色 {t.char_id} 立绘任务重复')
+            seen.add(t.char_id)
+            if not t.portrait_prompt.strip():
+                issues.append(f'角色 {t.char_id} portrait_prompt 为空')
+            low = t.negative
+            if not low.strip() or not any(k in low for k in ('文字', '对白', '水印', '文字/对白')):
+                issues.append(f'角色 {t.char_id} 负向提示词未排除文字/对白/水印')
+        return PortraitValidation(valid=not issues, issues=issues)
+
+    def portrait(
+        self, plan: AdaptPlan, bibles: BiblesBundle, max_fix: int = 3,
+    ) -> PortraitTaskList:
+        """L2 立绘/参考卡任务（供一格一张图作 img2img 参考源）。"""
+        avail = '可用后端：' + self.image_backend if self.image_backend != 'none' \
+            else '本机无 ComfyUI/Agnes 出图后端，backend 一律 none，仅出清单'
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                PORTRAIT_PMT, PortraitTaskList, 'portrait',
+                input_fingerprint=md5(plan.novel_title),
+                visual=bibles.visual, characters=bibles.characters,
+                backends=avail, repair=repair,
+            )
+            last = self._validate_portrait(res, bibles)
+            if last.valid:
+                if self.image_backend == 'none':
+                    for t in res.characters:
+                        t.backend = 'none'
+                return res
+            repair = '立绘任务校验未通过，请修复后重新输出 PortraitTaskList：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'立绘任务经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
 
     # ── 阶段 3：分镜脚本（严格校验 + 回填）───────────────
 
@@ -199,39 +318,143 @@ class ComicAgent:
 
     # ── 阶段 5：一格一张图 ───────────────────────────────
 
-    def image(self, briefs: BriefsBundle, episode: int,
-              input_fingerprint: str = '') -> ImageTaskList:
-        avail = '可用后端：' + self.image_backend if self.image_backend != 'none' else '本机无 ComfyUI/Agnes 出图后端，backend 一律 none，仅出清单'
-        tasks = self._call_phase(
-            IMAGE_PMT, ImageTaskList, f'image_ep{episode}',
-            input_fingerprint=input_fingerprint,
-            briefs=briefs, backends=avail, episode=episode,
-        )
-        # 出图后端未就绪时，强制 backend=none，不臆造后端已出图
-        if self.image_backend == 'none':
-            for t in tasks.tasks:
-                t.backend = 'none'
-        return tasks
+    @staticmethod
+    def _validate_image(tasks: ImageTaskList, briefs: BriefsBundle) -> ImageValidation:
+        """确定性校验出图任务：逐格 prompt 非空、负向排除文字、页号落在简报页集。"""
+        issues: List[str] = []
+        brief_pages = {b.page_no for b in briefs.briefs}
+        per_page = {}
+        for t in tasks.tasks:
+            key = f'p{t.page_no}格{t.panel_no}'
+            if not t.prompt.strip():
+                issues.append(f'{key} prompt 为空')
+            if not any(k in t.negative for k in ('文字', '对白', '水印', 'logo')):
+                issues.append(f'{key} 负向提示词未排除对白/文字/水印')
+            if t.backend not in ('comfyui', 'agnes', 'none'):
+                issues.append(f'{key} backend {t.backend} 非法')
+            if t.page_no not in brief_pages:
+                issues.append(f'{key} 页号 {t.page_no} 不在简报页 {sorted(brief_pages)} 中')
+            per_page[t.page_no] = per_page.get(t.page_no, 0) + 1
+        for pg in sorted(brief_pages):
+            if per_page.get(pg, 0) == 0:
+                issues.append(f'简报第{pg}页没有任何出图任务（一格一张图缺失）')
+        return ImageValidation(valid=not issues, issues=issues)
+
+    def image(
+        self, briefs: BriefsBundle, episode: int, input_fingerprint: str = '',
+        max_fix: int = 2,
+    ) -> ImageTaskList:
+        avail = '可用后端：' + self.image_backend if self.image_backend != 'none' \
+            else '本机无 ComfyUI/Agnes 出图后端，backend 一律 none，仅出清单'
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                IMAGE_PMT, ImageTaskList, f'image_ep{episode}',
+                input_fingerprint=input_fingerprint,
+                briefs=briefs, backends=avail, episode=episode, repair=repair,
+            )
+            last = self._validate_image(res, briefs)
+            if last.valid:
+                # 出图后端未就绪时，强制 backend=none，不臆造后端已出图
+                if self.image_backend == 'none':
+                    for t in res.tasks:
+                        t.backend = 'none'
+                return res
+            repair = '出图任务校验未通过，请修复后重新输出 ImageTaskList：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'出图任务经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
 
     # ── 阶段 6：嵌字 ─────────────────────────────────────
 
-    def letter(self, briefs: BriefsBundle, episode: int,
-               input_fingerprint: str = '') -> LetteringPlan:
-        return self._call_phase(
-            LETTER_PMT, LetteringPlan, f'letter_ep{episode}',
-            input_fingerprint=input_fingerprint,
-            briefs=briefs, episode=episode,
-        )
+    @staticmethod
+    def _validate_letter(plan: LetteringPlan, briefs: BriefsBundle) -> LetterValidation:
+        """确定性校验嵌字：逐页对白框数与简报一致、坐标归一化合法、尾巴指向说话人。"""
+        issues: List[str] = []
+        brief_by_page = {b.page_no: b for b in briefs.briefs}
+        plan_pages = {pg.page_no: pg for pg in plan.pages}
+        for pno, brief in brief_by_page.items():
+            page = plan_pages.get(pno)
+            if page is None:
+                issues.append(f'第{pno}页缺嵌字')
+                continue
+            n_lines = len(brief.lettering)
+            if len(page.boxes) != n_lines:
+                issues.append(f'第{pno}页对白框 {len(page.boxes)} 个，简报台词 {n_lines} 条，不一致')
+            speakers = {ln.speaker for ln in brief.lettering if ln.speaker}
+            for bx in page.boxes:
+                for v in (bx.x, bx.y, bx.w, bx.h):
+                    if not (0.0 <= v <= 1.0):
+                        issues.append(f'第{pno}页对白框坐标 {v} 越界（须 0~1）')
+                if bx.x + bx.w > 1.01 or bx.y + bx.h > 1.01:
+                    issues.append(f'第{pno}页对白框溢出页面边界')
+                if bx.tail_to and speakers and bx.tail_to not in speakers:
+                    issues.append(f'第{pno}页对白框尾巴指向 {bx.tail_to} 不在本页说话人 {sorted(speakers)}')
+        for pno in plan_pages:
+            if pno not in brief_by_page:
+                issues.append(f'第{pno}页嵌字无对应简报页')
+        return LetterValidation(valid=not issues, issues=issues)
+
+    def letter(
+        self, briefs: BriefsBundle, episode: int, input_fingerprint: str = '',
+        max_fix: int = 2,
+    ) -> LetteringPlan:
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                LETTER_PMT, LetteringPlan, f'letter_ep{episode}',
+                input_fingerprint=input_fingerprint,
+                briefs=briefs, episode=episode, repair=repair,
+            )
+            last = self._validate_letter(res, briefs)
+            if last.valid:
+                return res
+            repair = '嵌字校验未通过，请修复后重新输出 LetteringPlan：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'嵌字经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
 
     # ── 阶段 7：装订 ─────────────────────────────────────
 
-    def bind(self, plan: AdaptPlan, image_tasks: ImageTaskList, episode: int,
-             input_fingerprint: str = '') -> BindManifest:
-        return self._call_phase(
-            BIND_PMT, BindManifest, 'bind',
-            input_fingerprint=input_fingerprint,
-            plan=plan, image_tasks=image_tasks, episode=episode,
-        )
+    @staticmethod
+    def _validate_bind(man: BindManifest, episode: int) -> BindValidation:
+        """确定性校验装订：格式合法、页面目录非空、话数一致。"""
+        issues: List[str] = []
+        if man.episodes != episode:
+            issues.append(f'装订话数 {man.episodes} 与当前 {episode} 不一致')
+        if man.total_pages < 0:
+            issues.append('total_pages 不能为负')
+        for f in man.formats:
+            if f not in ('pdf', 'cbz', 'webtoon'):
+                issues.append(f'装订格式 {f} 非法（pdf/cbz/webtoon）')
+        if not man.pages_dir.strip():
+            issues.append('pages_dir 为空')
+        return BindValidation(valid=not issues, issues=issues)
+
+    def bind(
+        self, plan: AdaptPlan, image_tasks: ImageTaskList, episode: int,
+        input_fingerprint: str = '', max_fix: int = 2,
+    ) -> BindManifest:
+        repair = ''
+        last = None
+        for _ in range(max_fix + 1):
+            res = self._call_phase(
+                BIND_PMT, BindManifest, 'bind',
+                input_fingerprint=input_fingerprint,
+                plan=plan, image_tasks=image_tasks, episode=episode, repair=repair,
+            )
+            last = self._validate_bind(res, episode)
+            if last.valid:
+                return res
+            repair = '装订校验未通过，请修复后重新输出 BindManifest：\n' + '\n'.join(
+                f'- {i}' for i in last.issues)
+        raise ValueError(
+            f'装订经 {max_fix} 次回填后仍未通过校验：'
+            f'{last.issues if last else "未知"}')
 
     # ── 横切：证据分级（来源覆盖）────────────────────────
 

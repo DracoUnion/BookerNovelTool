@@ -20,15 +20,23 @@ ADAPT_PMT = '''
 
 ## 要求
 1. 定案 target_finish、画风、话数与每话页数；未定项写入 open_decisions（不得让下游擅自默认），已定项写入 locked_decisions。
-2. chapters 按连续章回切分，每段写清出处（source_span）与剧情白描；关键桥段挑出多步试探/拉锯/取舍的可玩切片候选，纯身世揭晓或一次性情感爆发标为单次演出。
-3. 把原著冲突转化为读者跟着追的画面与抉择，不按章回顺序搬成只能翻页看戏的过场。
-4. 记录底本版本、授权或洁本说明（source_provenance）。
+2. 定案 rights_mode（private_experiment/licensed_commercial/public_domain）与 clean_text（是否洁本，须与权利模式一致；未定则写入 open_decisions，下游不得擅自默认）。
+3. chapters 按连续章回切分，每段写清出处（source_span）与剧情白描；关键桥段挑出多步试探/拉锯/取舍的可玩切片候选，纯身世揭晓或一次性情感爆发标为单次演出。
+4. 把原著冲突转化为读者跟着追的画面与抉择，不按章回顺序搬成只能翻页看戏的过场。
+5. 记录底本版本、授权或洁本说明（source_provenance）。
+
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
 
 ## 输出格式
 ```
 {{
   "novel_title": "...",
   "source_provenance": "...",
+  "rights_mode": "private_experiment",
+  "clean_text": true,
   "target_finish": "graybox|comic-slice|finished-comic|serialized",
   "art_style": "...",
   "episode_count": 1,
@@ -65,6 +73,11 @@ BIBLE_PMT = '''
 4. 视觉圣经（单一事实源）：画风定调、配色、线条、页面/面板比例、版面布局、视觉目标参照；下游生图与嵌字只引用这里，不另起炉灶。
 5. 原著语言、文化背景、目标市场与界面语言分开考虑，不拿流行元素冲淡原著时代气息。
 
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
+
 ## 输出格式
 ```
 {{
@@ -86,6 +99,46 @@ BIBLE_PMT = '''
     "visual_targets": ["..."]
   }},
   "alias_review": [{{ "alias": "...", "canonical": "...", "evidence": "...", "action": "pending" }}]
+}}
+```
+'''
+
+
+# ──── 阶段 2b：L2 立绘/参考卡任务 → PortraitTaskList ────
+
+PORTRAIT_PMT = '''
+你是一位漫画角色设定师。为角色圣经中的每个角色生成一张「L2 立绘/参考卡」出图任务：正面全身、固定站姿的参考卡，供后续一格一张图时作 img2img 参考（L2 参考源），保证跨格跨话一致性。提示词把角色 L1 外观硬描述与视觉圣经定调合成，负向提示词必须排除文字/对白/水印。出图后端缺失时 backend 一律 none（只出清单，不臆造已出图）。输出 JSON（三个反引号 ``` 包裹），字段与 PortraitTaskList 一致。
+
+## 视觉圣经（单一源，画风/比例/配色以此为准）
+[content]
+{visual}
+[/content]
+
+## 角色圣经（逐角色 L1 外观硬描述）
+[content]
+{characters}
+[/content]
+
+## 出图后端可用情况
+{backends}
+
+## 要求
+1. 每个角色一条 PortraitTask：char_id/name 原样取角色圣经，l1_prompt 内嵌该角色 L1 描述，portrait_prompt 写正面全身参考卡（含画风/配色/比例/材质，不含台词动作）。
+2. negative 必须含「文字、对白、水印、logo」；有视觉目标图的把路径写进 reference_locks。
+3. 出图后端为 none 时，逐条 backend 一律 none。
+4. 仅输出一个 PortraitTaskList JSON，包含在三个反引号 ``` 中。
+
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
+
+## 输出格式
+```
+{{
+  "characters": [
+    {{"char_id": "char_001", "name": "...", "l1_prompt": "...", "portrait_prompt": "...", "backend": "none", "size": "1024x1024", "seed": 0, "negative": "文字、对白、水印、logo", "reference_locks": ["visual-bible/characters/char_001/ref.png"]}}
+  ]
 }}
 ```
 '''
@@ -214,6 +267,11 @@ IMAGE_PMT = '''
 3. 参考图（reference_locks）作为 img2img 条件（L2），主角与关键演出优先消耗生成额度。
 4. 仅输出一个 ImageTaskList JSON，包含在三个反引号 ``` 中。
 
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
+
 ## 输出格式
 ```
 {{
@@ -240,6 +298,11 @@ LETTER_PMT = '''
 2. 对白全部来自简报的 lettering，不新增不改写台词；tail_to 指向说话人角色 id。
 3. 纯字幕与静音必须也能读通，不依赖配音。
 4. 仅输出一个 LetteringPlan JSON，包含在三个反引号 ``` 中。
+
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
 
 ## 输出格式
 ```
@@ -270,8 +333,14 @@ BIND_PMT = '''
 
 ## 要求
 1. 写清 episodes、total_pages、formats、pages_dir（页面图片所在目录）与装订说明。
-2. 出图后端为 none 时，notes 如实标注「页面未生成，装订待页面就绪后执行」，不假装已完成。
-3. 仅输出一个 BindManifest JSON，包含在三个反引号 ``` 中。
+2. 如实判定 bound（是否已具备可装订的页面图）与 rendered_pages（参与装订的实存页面图数）；出图后端为 none 时 bound=false，notes 标注「页面未生成，装订待页面就绪后执行」。
+3. output_files 由装订执行者按实际落盘结果回填，本阶段留空即可；不得臆造已存在的文件。
+4. 仅输出一个 BindManifest JSON，包含在三个反引号 ``` 中。
+
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
 
 ## 输出格式
 ```
@@ -280,6 +349,9 @@ BIND_PMT = '''
   "total_pages": 0,
   "formats": ["cbz"],
   "pages_dir": "pages",
+  "bound": false,
+  "rendered_pages": 0,
+  "output_files": [],
   "notes": "..."
 }}
 ```

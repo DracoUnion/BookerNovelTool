@@ -27,11 +27,35 @@ class ChapSlice(BaseModel):
 # ──── 阶段 1：速览原著与定案 → adapt.json ──────────────────
 
 
+class ChapterRef(BaseModel):
+    """源文件切章引用（ingest 确定性切章，非 LLM 改编切片）。"""
+
+    index: int = Field(..., description="章节序号（从 1 开始）")
+    title: str = Field(default="", description="章节标题")
+    chars: int = Field(default=0, description="本章字符数")
+
+
+class IngestManifest(BaseModel):
+    """源文件导入（阶段 0，确定性）：源类型、体量、切章与洁本断言。"""
+
+    source_path: str = Field(..., description="源文件路径")
+    source_kind: Literal["txt", "md", "epub", "docx", "unknown"] = Field(
+        default="unknown", description="源文件类型")
+    total_chars: int = Field(default=0, description="归一化全文字符数")
+    chapter_count: int = Field(default=1, description="切章数")
+    chapters: List[ChapterRef] = Field(default_factory=list, description="章节引用")
+    clean_text: bool = Field(default=True, description="源是否已为洁本（无版权/注释杂质）")
+    notes: str = Field(default="", description="导入说明/限制")
+
+
 class AdaptPlan(BaseModel):
     """速览原著、定案目标、章节切分与改编计划（对应 text2comics adapt + 大纲）。"""
 
     novel_title: str = Field(..., description="原著名称")
     source_provenance: str = Field(..., description="底本版本、授权或洁本说明")
+    rights_mode: Literal["private_experiment", "licensed_commercial", "public_domain"] = Field(
+        default="private_experiment", description="权利模式（进入权利门禁）")
+    clean_text: bool = Field(default=True, description="洁本断言（须与权利模式一致，下游不得默认）")
     target_finish: Literal["graybox", "comic-slice", "finished-comic", "serialized"] = Field(
         ..., description="目标完成度：灰盒 / 单话切片 / 完整漫画 / 连载")
     art_style: str = Field(..., description="画风取向")
@@ -42,6 +66,13 @@ class AdaptPlan(BaseModel):
     adaptation_plan: str = Field(..., description="改编计划/大纲：话数、场景、桥段、节奏")
     locked_decisions: List[str] = Field(default_factory=list, description="已定案条目（不可擅自改回默认）")
     open_decisions: List[str] = Field(default_factory=list, description="待定项（需用户定案，下游不得擅自默认）")
+
+
+class AdaptValidation(BaseModel):
+    """速览定案校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单（喂回 LLM 修复）")
 
 
 # ──── 阶段 2：三圣经 + 别名审查 → bible.json ───────────────
@@ -114,6 +145,47 @@ class BiblesBundle(BaseModel):
     visual: VisualBible = Field(..., description="视觉圣经（单一源）")
     alias_review: List[AliasCandidate] = Field(
         default_factory=list, description="别名变体审查（与 characters.alias_review 一致，便于顶层访问）")
+
+
+class BibleValidation(BaseModel):
+    """三圣经校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单（喂回 LLM 修复）")
+
+
+# ──── 阶段 2b：L2 立绘/参考卡任务 → portraits/portrait-tasks.json ─
+# （inkstone portrait / text2comics 定装图 / codex reference-card）
+
+
+class PortraitTask(BaseModel):
+    """一张角色立绘/参考卡任务（L2 参考源；对白绝不进图）。"""
+
+    char_id: str = Field(..., description="角色唯一标识（引用角色圣经）")
+    name: str = Field(..., description="角色名")
+    l1_prompt: str = Field(default="", description="内嵌 L1 外观硬描述（保证与角色圣经一致）")
+    portrait_prompt: str = Field(..., description="L2 立绘/参考卡提示词（正面全身、无文字）")
+    backend: Literal["comfyui", "agnes", "none"] = Field(
+        default="none", description="出图后端；无可用后端时 none（仅出清单）")
+    size: str = Field(default="1024x1024", description="出图尺寸")
+    seed: int = Field(default=0, description="随机种子（可复现）")
+    negative: str = Field(default="", description="负向提示词（排除文字/对白/水印）")
+    reference_locks: List[str] = Field(
+        default_factory=list, description="引用的视觉目标图路径（一致性参照）")
+
+
+class PortraitTaskList(BaseModel):
+    """全部角色立绘任务（跨话，全书级）。"""
+
+    characters: List[PortraitTask] = Field(
+        default_factory=list, description="逐角色立绘任务")
+
+
+class PortraitValidation(BaseModel):
+    """立绘任务校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单")
 
 
 # ──── 阶段 3：分镜脚本（严格 JSON）→ panels/epNNN.json ────
@@ -218,6 +290,13 @@ class ImageTaskList(BaseModel):
     tasks: List[ImageTask] = Field(default_factory=list, description="出图任务清单")
 
 
+class ImageValidation(BaseModel):
+    """出图任务校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单")
+
+
 # ──── 阶段 6：嵌字 → lettering/epNNN.json ─────────────────
 
 
@@ -246,17 +325,60 @@ class LetteringPlan(BaseModel):
     pages: List[PageLettering] = Field(default_factory=list, description="逐页嵌字")
 
 
+class LetterValidation(BaseModel):
+    """嵌字校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单")
+
+
+# ──── 阶段 6b：组版（panel→page）→ compose/page-plan.json ───
+
+
+class ComposePage(BaseModel):
+    """一页的组版（格图 → 画布版面；确定性几何）。"""
+
+    page_no: int = Field(..., description="页号")
+    panel_images: List[str] = Field(
+        default_factory=list, description="本页各格图路径（相对工作区）")
+    placement: List[List[float]] = Field(
+        default_factory=list, description="逐格归一化放置坐标 [x0,y0,x1,y1]")
+    rendered: bool = Field(default=False, description="是否已栅格化到 pages/")
+
+
+class ComposeManifest(BaseModel):
+    """组版清单（把一格一张图拼回页面；无页面图时仅几何，rendered=false）。"""
+
+    total_pages: int = Field(default=0, description="总页数")
+    page_size: str = Field(default="A4 竖版", description="画幅/页面尺寸")
+    pages_dir: str = Field(default="pages", description="组版后页面图目录")
+    pages: List[ComposePage] = Field(default_factory=list, description="逐页组版")
+    rendered: bool = Field(default=False, description="是否已实际拼版落盘")
+    notes: str = Field(default="", description="组版说明/限制")
+
+
 # ──── 阶段 7：装订 → bind/MANIFEST.json ───────────────────
 
 
 class BindManifest(BaseModel):
-    """PDF/CBZ/条漫装订清单。"""
+    """PDF/CBZ/条漫装订清单（可含实际落盘产物）。"""
 
     episodes: int = Field(..., description="话数")
     total_pages: int = Field(default=0, description="总页数")
     formats: List[str] = Field(default_factory=lambda: ["cbz"], description="输出格式 pdf/cbz/webtoon")
     pages_dir: str = Field(..., description="页面图片目录（供装订）")
+    bound: bool = Field(default=False, description="是否已实际装订落盘")
+    rendered_pages: int = Field(default=0, description="参与装订的实存页面图数")
+    output_files: List[str] = Field(
+        default_factory=list, description="实际产出的装订文件（相对工作区）")
     notes: str = Field(default="", description="装订说明/限制")
+
+
+class BindValidation(BaseModel):
+    """装订校验结果（确定性校验，失败回填）。"""
+
+    valid: bool = Field(..., description="是否通过校验")
+    issues: List[str] = Field(default_factory=list, description="问题清单")
 
 
 # ──── 横切：证据分级（ai-comic-drama 确定性检查）──────────
