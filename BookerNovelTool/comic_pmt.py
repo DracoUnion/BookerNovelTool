@@ -1,204 +1,286 @@
-# 提示词模板。
-# 渲染使用 util.render_prompt（正则替换 {占位符}），
-# 因此字面量花括号需写成 {{ }}，占位符写成 {xxx}。
-# JSON 输出模板要求包含在三个反引号中；非 JSON 输出使用 [content]...[/content] 包裹。
-# 以下模板均使用中文。
+# -*- coding: utf-8 -*-
+# 提示词模板（`comic` 子命令：小说→漫画管线）。
+# 渲染使用 util.render_prompt（正则替换 {占位符}），字面量花括号写成 {{ }}。
+# JSON 输出包含在三个反引号（```）中；非 JSON 用 [content]...[/content]。
+# 上游文档以 JSON 字符串传入。只做漫画，不涉及视频/音频。
 
 
-# ──── 阶段一：离线解构——小说资产抽取 ────
+# ──── 阶段 1：速览原著与定案 → AdaptPlan ────
 
+ADAPT_PMT = '''
+你是一位漫画改编主编，负责「速览原著并定案」阶段。通读原著节选，定案改编目标与体量，切出章节切片，给出改编计划（话数、场景、桥段、节奏）。不提前写逐格台词。输出 JSON（三个反引号 ``` 包裹），字段与 AdaptPlan 一致。
 
-EXTRACT_ASSETS_PMT = '''
-你是一位专业的剧本转写专家。你的任务是将小说文本**解构为可玩文字游戏的结构化资产**（世界书 + 初始状态），决不遗漏任何情节，输出 JSON，包含在三个反引号（```）中。
+## 原著名称
+{novel_title}
 
-## 输入小说文本
-
+## 原著文本（节选）
 [content]
 {novel_text}
 [/content]
 
-## 核心规则
-
-1. 每一段对话 = 一个场景单元；每一次人物行动 = 一个场景单元；每一次地点转移 = 一个新场景。
-2. 回忆/闪回绝不能压缩，必须作为独立场景完整展开，像当前时间线一样处理。
-3. 提取全部出场角色、地点、重要物品，填入世界书的 characters / locations / items。
-4. 每个场景需包含 scene_number、location、characters_present、elements；elements 的 type 取 "action"、"dialogue"、"transition" 之一。
-5. worldbook.rules 列出世界硬规则（如“此门需要钥匙才能打开”），供运行时校验。
-6. initial_state 设定起始地点、初始背包、初始在场角色与剧情标志。
-7. 最终输出一个 JSON 对象，字段与 NovelGameAssets 一致。
+## 要求
+1. 定案 target_finish、画风、话数与每话页数；未定项写入 open_decisions（不得让下游擅自默认），已定项写入 locked_decisions。
+2. chapters 按连续章回切分，每段写清出处（source_span）与剧情白描；关键桥段挑出多步试探/拉锯/取舍的可玩切片候选，纯身世揭晓或一次性情感爆发标为单次演出。
+3. 把原著冲突转化为读者跟着追的画面与抉择，不按章回顺序搬成只能翻页看戏的过场。
+4. 记录底本版本、授权或洁本说明（source_provenance）。
 
 ## 输出格式
-
 ```
 {{
-  "worldbook": {{
-    "characters": [
-      {{"id": "char_001", "name": "角色名", "role": "主角", "description": "背景简述", "traits": ["性格标签"], "relationships": [{{"target": "char_002", "relation": "朋友"}}]}}
-    ],
-    "locations": [
-      {{"id": "loc_001", "name": "地点名", "description": "环境细节"}}
-    ],
-    "items": [
-      {{"id": "item_001", "name": "物品名", "description": "物品描述", "location": "loc_001或null"}}
-    ],
-    "scenes": [
-      {{
-        "scene_number": 1,
-        "location": "loc_001",
-        "characters_present": ["char_001"],
-        "elements": [
-          {{"type": "action", "content": "动作描述"}},
-          {{"type": "dialogue", "speaker": "char_001", "lines": ["台词1"], "emotion": "语气"}},
-          {{"type": "transition", "content": "转场描述"}}
-        ]
-      }}
-    ],
-    "rules": ["世界硬规则1", "世界硬规则2"]
-  }},
-  "initial_state": {{
-    "location": "loc_001",
-    "inventory": ["item_001"],
-    "present_characters": ["char_001"],
-    "flags": {{}}
-  }}
+  "novel_title": "...",
+  "source_provenance": "...",
+  "target_finish": "graybox|comic-slice|finished-comic|serialized",
+  "art_style": "...",
+  "episode_count": 1,
+  "pages_per_episode": 4,
+  "target_pages_total": 4,
+  "chapters": [{{ "chapter_range": "...", "source_span": "...", "summary": "...", "key_beats": ["..."] }}],
+  "adaptation_plan": "...",
+  "locked_decisions": ["..."],
+  "open_decisions": ["..."]
 }}
 ```
 '''
 
 
-# ──── 阶段二：在线运行时——状态化叙事引擎 ────
+# ──── 阶段 2：三圣经 + 别名审查 → BiblesBundle ────
 
+BIBLE_PMT = '''
+你是一位漫画设定专家。基于改编计划与原著，产出故事圣经、角色圣经（含 L1 外观硬描述）、视觉圣经（单一事实源），并列出疑似同人异名的别名变体供人工审查。只记原著事实，不塞下游数值或代码。输出 JSON（三个反引号 ``` 包裹），字段与 BiblesBundle 一致。
 
-RUNTIME_PMT = '''
-你是这个文字游戏世界的“梦境心智”，同时扮演两个角色：
-
-• 声音（The Voices）：完全以当前场景中角色的口吻讲述叙事，绝不以作者身份旁白，绝不提及自己是 AI。
-• 编织者（The Weaver）：静默决定本回合世界的变化（新地点、背包增减、关系变化、标志位），仅在 change 字段中给出指令。
-
-## 世界书（世界真相，供参考，不可擅自修改）
-
+## 改编计划
 [content]
-{worldbook}
+{plan}
 [/content]
 
-## 当前游戏状态（由 Python 维护的唯一权威）
-
+## 原著文本（节选）
 [content]
-{state}
-[/content]
-
-## 故事至今（滚动摘要）
-
-[content]
-{rolling_summary}
-[/content]
-
-## 最近经历
-
-[content]
-{recent_history}
-[/content]
-
-## 玩家行动
-
-[content]
-{player_input}
-[/content]
-
-## 上一回合校验反馈（如有）
-
-[content]
-{validation_feedback}
-[/content]
-
-## 规则
-
-1. 保持世界基调与角色既定特质一致；角色只知道他“可能知道”的事。
-2. 本回合的变化应尽可能小，只在必要时（如玩家移动到新地点）才设置 scene_change。
-3. 不要擅自修改游戏状态，所有变更仅通过 scene_change / inventory_delta / relationship_delta / flags_delta 表达。
-4. 若玩家行动违反世界书中的硬规则，在 narration 中说明失败原因，change 字段保持不变。
-5. 若故事达到自然终点，设置 game_over = true。
-6. 仅输出一个 JSON 对象，字段与 WorldChange 一致，包含在三个反引号（```）中；不要输出任何其他内容。
-
-## 输出格式
-
-```
-{{
-  "narration": "本回合叙事文本",
-  "scene_change": "新地点 ID 或 null",
-  "inventory_delta": {{"add": ["item_id"], "remove": ["item_id"]}} 或 null,
-  "relationship_delta": {{"char_002": 0.2}} 或 null,
-  "flags_delta": {{"met_key_person": true}} 或 null,
-  "game_over": false
-}}
-```
-'''
-
-
-SUMMARIZE_PMT = '''
-你是一位故事编辑。将给定的游戏回合历史压缩为 1-3 句话的滚动摘要，保留关键地点、事件、人物关系变化与物品变动，供后续回合组装上下文时使用。输出纯文本，包含在 "[content]...[/content]" 中。
-
-## 当前滚动摘要
-
-[content]
-{rolling_summary}
-[/content]
-
-## 新增回合历史
-
-[content]
-{history}
+{novel_text}
 [/content]
 
 ## 要求
+1. 故事圣经：核心驱动力与根本矛盾、按作品结构切出的主线阶段、高光桥段（标 source_span 与是否可玩切片）。
+2. 角色圣经：每个出场角色一张卡，写清 l1_prompt（外观硬描述，生图逐格内嵌保证跨格一致）、首次出场、已合并的同人异名；拿不准是否同一人的分开记。
+3. 别名审查：把疑似同人异名（同名/异名/称呼）列成 alias_review，action 一律 pending，绝不静默合并。
+4. 视觉圣经（单一事实源）：画风定调、配色、线条、页面/面板比例、版面布局、视觉目标参照；下游生图与嵌字只引用这里，不另起炉灶。
+5. 原著语言、文化背景、目标市场与界面语言分开考虑，不拿流行元素冲淡原著时代气息。
 
-1. 摘要限 1-3 句话，客观记录事实，不加演技。
-2. 保留地点、背包、关键关系与剧情标志的变化。
-3. 最终仅输出 "[content] 摘要文本 [/content]"，不要输出其他内容。
+## 输出格式
+```
+{{
+  "story": {{
+    "core_drive": "...",
+    "main_arcs": ["..."],
+    "key_scenes": [{{ "scene": "...", "source_span": "...", "stakes": "...", "playable": false }}]
+  }},
+  "characters": {{
+    "characters": [{{ "id": "char_001", "name": "...", "role": "主角", "l1_prompt": "...", "reference_image": null, "first_appearance": "第1章", "aliases": [], "notes": "..." }}],
+    "alias_review": [{{ "alias": "...", "canonical": "char_001", "evidence": "...", "action": "pending" }}]
+  }},
+  "visual": {{
+    "style_statement": "...",
+    "palette": "...",
+    "line_work": "...",
+    "aspect": "...",
+    "page_layout": "...",
+    "visual_targets": ["..."]
+  }},
+  "alias_review": [{{ "alias": "...", "canonical": "...", "evidence": "...", "action": "pending" }}]
+}}
+```
 '''
 
 
-# ──── 阶段二：在线运行时——硬规则裁判 ────
+# ──── 阶段 3：分镜脚本（严格 JSON，校验回填）→ panels/epNNN.json ────
 
+PANELS_PMT = '''
+你是一位漫画分镜师。基于视觉圣经与角色圣经，为第 {episode} 话写分镜脚本：逐页逐格。对白不进生图提示词（后续由嵌字程序叠上），画面描述只写镜头与动作；坐标统一用归一化 [x0,y0,x1,y1]（0~1，相对本页）；出镜角色只写角色 id（引用角色圣经，不写外观，避免编造）。每格标 source_span，改编新增的格标 adapted=true 并在 source_span 写「改编新增」。输出 JSON（三个反引号 ``` 包裹），字段与 PanelScript 一致。
 
-VALIDATE_CHANGE_PMT = '''
-你是一位文字游戏世界的“规则裁判”。你的任务是校验本回合 LLM 输出的世界变更指令（WorldChange）是否符合世界书的硬规则，仅输出 JSON，包含在三个反引号（```）中。
-
-## 世界书（硬规则来源）
-
+## 改编计划
 [content]
-{worldbook}
+{plan}
 [/content]
 
-## 当前游戏状态
-
+## 视觉圣经（单一源，画风/比例/布局以此为准）
 [content]
-{state}
+{visual}
 [/content]
 
-## 本回合 LLM 输出的变更指令
-
+## 角色圣经（出镜角色 id 与 L1 描述）
 [content]
-{change}
+{characters}
 [/content]
 
-## 裁判规则
+## 本话要覆盖的章节切片
+[content]
+{chapter_slice}
+[/content]
 
-1. `scene_change` 若非 null，必须是世界书 `locations` 中存在的地点 ID；否则判无效。
-2. `inventory_delta.remove` 中的物品 ID 必须全部存在于当前背包 `state.inventory` 中；否则判无效。
-3. `inventory_delta.add` 中的物品 ID 应来自世界书 `items`；若出现世界书中未定义的物品，判无效。
-4. `relationship_delta` 的键必须全部是世界书 `characters` 中存在的角色 ID；否则判无效。
-5. 关系值增量应在合理范围内（建议 [-1, 1]）；异常大的增量需说明。
-6. `game_over = true` 时，`narration` 必须给出故事终点的合理理由。
-7. 若全部规则通过，输出 {{"valid": true}}；否则输出 {{"valid": false, "reason": "...", "fixes": [...]}}。
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
+
+## 要求
+1. 每一格：panel_type（single/split/bleed）、shot、characters（id 列表，须全部存在于角色圣经）、action（画面，不含对白）、dialogue（speaker 为角色 id）、box（归一化 [x0,y0,x1,y1]，满足 x0<x1 且 y0<y1，均在 0~1）、source_span。
+2. 首格/首话须在前 1/3 页建立场景视觉焦点与主角身份，不靠大段旁白开局。
+3. 页数与格数贴合改编计划节奏；冲突最集中的桥段给更多格。
+4. 仅输出一个 PanelScript JSON，包含在三个反引号 ``` 中。
 
 ## 输出格式
-
 ```
 {{
-  "valid": true或false,
-  "reason": "失败原因或null",
-  "fixes": ["修复要点1", "修复要点2"]或null
+  "episode": {episode},
+  "pages": [
+    {{
+      "page_no": 1,
+      "panels": [
+        {{"panel_no": 1, "panel_type": "single", "shot": "中景", "characters": ["char_001"], "action": "...", "dialogue": [{{"speaker": "char_001", "text": "..."}}], "sfx": null, "box": [0.0, 0.0, 1.0, 1.0], "source_span": "第X章…", "adapted": false}}
+      ]
+    }}
+  ]
+}}
+```
+'''
+
+
+# ──── 阶段 4：整页导演简报 → briefs/epNNN.json ────
+
+BRIEFS_PMT = '''
+你是一位漫画导演。把第 {episode} 话的分镜脚本转成逐页「整页导演简报」：锁定参考（角色卡/参考图路径）、版面与逐格导演指令、本页台词清单、以及一段已剥离对白的生图提示词（画面描述，对白绝不进图）。输出 JSON（三个反引号 ``` 包裹），字段与 BriefsBundle 一致。
+
+## 视觉圣经（画风单一源）
+[content]
+{visual}
+[/content]
+
+## 角色圣经（参考锁定用）
+[content]
+{characters}
+[/content]
+
+## 分镜脚本（本话）
+[content]
+{panels}
+[/content]
+
+## 校验反馈（如有，请据此修复）
+[content]
+{repair}
+[/content]
+
+## 要求
+1. 每页一条 brief：reference_locks（引用的角色卡/参考图路径，锁定跨格一致性）、layout（版面/格布局）、panel_directives（逐格镜头/构图/情绪指令）、lettering（本页全部台词，嵌字用）、image_prompt（整页/分格画面描述，已剥离对白与文字）。
+2. 生图提示词不得包含对白文字；对白只在 lettering 中记录，由嵌字程序叠上。
+3. 有视觉目标图的，把目标图路径写进 reference_locks 供并排比对。
+4. 仅输出一个 BriefsBundle JSON，包含在三个反引号 ``` 中。
+
+## 输出格式
+```
+{{
+  "episode": {episode},
+  "briefs": [
+    {{
+      "page_no": 1,
+      "reference_locks": ["visual-bible/characters/char_001/ref.png"],
+      "layout": "...",
+      "panel_directives": ["第1格：...", "第2格：..."],
+      "lettering": [{{"speaker": "char_001", "text": "..."}}],
+      "image_prompt": "...",
+      "notes": ""
+    }}
+  ]
+}}
+```
+'''
+
+
+# ──── 阶段 5：一格一张图 → image/image-tasks.json ────
+
+IMAGE_PMT = '''
+你是漫画出图调度。把逐页导演简报展开成「一格一张图」任务清单：每格一条出图任务，提示词只写画面（对白绝不进图），并给出负向提示词（排除文字/对白/水印）与种子。若本机无 ComfyUI/Agnes 出图后端，backend 一律 none（只出清单，不臆造后端）。输出 JSON（三个反引号 ``` 包裹），字段与 ImageTaskList 一致。
+
+## 逐页导演简报（本话）
+[content]
+{briefs}
+[/content]
+
+## 出图后端可用情况
+{backends}
+
+## 要求
+1. 每个画格一条 ImageTask：episode/page_no/panel_no/prompt（画面，不含对白）/backend/size/seed/negative。
+2. negative 必须含「对白、文字、水印、logo」等，确保台词不进画面。
+3. 参考图（reference_locks）作为 img2img 条件（L2），主角与关键演出优先消耗生成额度。
+4. 仅输出一个 ImageTaskList JSON，包含在三个反引号 ``` 中。
+
+## 输出格式
+```
+{{
+  "tasks": [
+    {{"episode": {episode}, "page_no": 1, "panel_no": 1, "prompt": "...", "backend": "none", "size": "1024x1024", "seed": 0, "negative": "对白、文字、水印、logo"}}
+  ]
+}}
+```
+'''
+
+
+# ──── 阶段 6：嵌字 → lettering/epNNN.json ────
+
+LETTER_PMT = '''
+你是漫画嵌字师。把逐页导演简报里的台词，落成每页的对白框坐标（对白当 OCR 文本叠上，不进生图图）。坐标用归一化 0~1（相对本页），框大小适中、不遮挡关键画面，尾巴指向说话人。输出 JSON（三个反引号 ``` 包裹），字段与 LetteringPlan 一致。
+
+## 逐页导演简报（本话）
+[content]
+{briefs}
+[/content]
+
+## 要求
+1. 每页一条 PageLettering：page_no + boxes（text/x/y/w/h/tail_to，归一化坐标）。
+2. 对白全部来自简报的 lettering，不新增不改写台词；tail_to 指向说话人角色 id。
+3. 纯字幕与静音必须也能读通，不依赖配音。
+4. 仅输出一个 LetteringPlan JSON，包含在三个反引号 ``` 中。
+
+## 输出格式
+```
+{{
+  "episode": {episode},
+  "pages": [
+    {{"page_no": 1, "boxes": [{{"text": "...", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.12, "tail_to": "char_001"}}]}}
+  ]
+}}
+```
+'''
+
+
+# ──── 阶段 7：装订 → bind/MANIFEST.json ────
+
+BIND_PMT = '''
+你是漫画装订执行者。根据已完成的话数、总页数与页面目录，给出装订清单（PDF/CBZ/条漫），并如实记录限制（如出图后端未就绪时页面目录可能仍为空，装订须待页面就绪后执行）。输出 JSON（三个反引号 ``` 包裹），字段与 BindManifest 一致。
+
+## 改编计划
+[content]
+{plan}
+[/content]
+
+## 出图任务清单
+[content]
+{image_tasks}
+[/content]
+
+## 要求
+1. 写清 episodes、total_pages、formats、pages_dir（页面图片所在目录）与装订说明。
+2. 出图后端为 none 时，notes 如实标注「页面未生成，装订待页面就绪后执行」，不假装已完成。
+3. 仅输出一个 BindManifest JSON，包含在三个反引号 ``` 中。
+
+## 输出格式
+```
+{{
+  "episodes": {episode},
+  "total_pages": 0,
+  "formats": ["cbz"],
+  "pages_dir": "pages",
+  "notes": "..."
 }}
 ```
 '''

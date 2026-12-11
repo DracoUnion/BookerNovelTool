@@ -181,27 +181,33 @@ novel-tool game book.txt -o adaptation
 | `--up-to` | 执行到该阶段后停止 `brief`/`analyze`/`concept`/`design`/`art`/`build`/`qa` | `qa`（全部） |
 | `--resume` | 从 `game_state.json` 恢复上游状态并续接未完成阶段 | 关闭 |
 
-### 小说转文字游戏（comic）
+### 小说改编漫画（comic）
 
-把一本小说转化为可玩的状态化文字游戏：先离线解构出世界书（角色、地点、物品、规则）与初始状态，再进入对话式运行时，玩家输入行动，LLM 以角色口吻叙事，Python 侧严格维护世界状态（位置、背包、关系、标志）：
+把一本小说改编为**漫画（非游戏）**：合并 4 个漫画参考项目（codex-novel-to-comic-studio / inkstone / text2comics / ai-comic-drama）的可恢复、可审计、可门禁七阶段管线，只做漫画、不涉及视频/音频：
 
 ```bash
-novel-tool comic book.txt -o game
+novel-tool comic book.txt -o comic
 ```
+
+七阶段依次产出（JSON 真相层）：① 速览原著与定案 → `adapt.json`；② 故事/角色/视觉三圣经 + 别名审查 → `bible.json`（视觉圣经单一源）；③ 分镜脚本（严格 JSON，保存前校验、失败回填 LLM 修复）→ `panels/epNNN.json`；④ 整页导演简报 → `briefs/epNNN.json`；⑤ 一格一张图（对白不进生图提示词）→ `image/image-tasks.json`；⑥ 对白嵌字 → `lettering/epNNN.json`；⑦ PDF/CBZ 装订清单 → `bind/MANIFEST.json`；另有 `state.json`（检查点）与 `APPROVED_<phase>`（审批门禁）。
+
+横切机制：`state.json` + 不覆盖已有产物（可续跑）；输入指纹 hash 锁（上游改则下游缓存自动失效重出）；bible/panels 审批门禁；别名变体不静默合并；来源追溯与证据分级（`VERIFIED/PARTIAL/UNVERIFIED`，写 `panels/epNNN.coverage.json`）。出图后端缺失时仅出 image-prompt 清单，不臆造已出图。
 
 建议加上 `-ST -TN` 关闭流式输出与思考模式，避免 LLM 返回空 content 导致 JSON 解析失败。
 
-可选参数：
-
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
-| `novel` | 小说文本文件路径（UTF-8） | 必填 |
-| `-o, --output` | 输出目录 | `<小说所在目录>/<书名>_game` |
-| `--extract-only` | 仅执行离线资产抽取，不进入游戏运行时 | 关闭 |
-| `--approve-worldbook` | 抽取世界书后暂停，等待人工确认再初始化运行时 | 关闭 |
-| `--resume` | 从已保存的 `final_state.json` 恢复上一局状态并继续 | 关闭 |
-
-输出：`worldbook.json`（世界书）、`initial_state.json`（初始状态）、`final_state.json`（最终运行时状态）、`comic-state.json`（审核锁状态标记，记录 `extracted / state_initialized / running / finished` 阶段，供 `--resume` 与下一步指令使用）。
+| `novel` | 原著文本文件路径（UTF-8） | 必填 |
+| `-o, --output` | 工作区目录 | `<小说所在目录>/<书名>_comic` |
+| `--title` | 原著名称 | 文件名 |
+| `--episodes` | 改编话数 | adapt 定案 / 1 |
+| `--up-to` | 执行到该阶段停止 `adapt`/`bible`/`panels`/`briefs`/`image`/`letter`/`bind` | `bind`（全部） |
+| `--force` | 忽略已有产物重跑 | 关闭（默认不覆盖，可续跑） |
+| `--gate` | 在 bible/panels 设审批门禁，人工确认后才放行下游 | 关闭（quick 自动放行） |
+| `--approve` | 写入对应阶段 `APPROVED` 标记后继续（`bible`/`panels`/`all`） | 无 |
+| `--review-aliases` | 发现别名变体时暂停，等待人工合并/驳回（不静默） | 关闭 |
+| `--image-backend` | 一格一张图出图后端 `none`/`comfyui`/`agnes` | `none`（仅出清单） |
+| `--resume` | 显式续跑（默认即跳过已完成阶段） | 关闭 |
 
 ### 小说解构与文字游戏运行时（gal-parse / gal-play）
 

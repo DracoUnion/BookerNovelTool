@@ -8,8 +8,10 @@ from os import path
 
 from BookerNovelTool.comic import ComicAgent, ComicOrchestrator
 from BookerNovelTool.comic_models import (
-    GameCharacter, GameItem, GameLocation, GameScene, GameState, InitialGameState,
-    NovelGameAssets, SceneElement, Worldbook, WorldChange, ValidationResult,
+    AdaptPlan, AliasCandidate, BiblesBundle, BindManifest, BriefsBundle,
+    CharacterBible, CharCard, ChapSlice, ImageTask, ImageTaskList, KeyScene,
+    LetteringPlan, Line, Page, PageBrief, Panel, PanelScript, PageLettering,
+    StoryBible, TextBox, VisualBible,
 )
 from BookerNovelTool.gts_fiction import GtsFictionOrchestrator
 from BookerNovelTool.util import write_text
@@ -108,223 +110,227 @@ def test_gts_fiction():
     assert '润色：' in open(os.path.join(args.out_dir, '润色正文1.md'), encoding='utf8').read()
     print('gts-fiction OK; files:', sorted(os.listdir(args.out_dir)))
 
-# ── comic：mock LLM，跑通离线抽取 + 运行时一回合 ──────────
+# ── comic：小说→漫画管线（mock LLM）────────────────────────
 
 
-def _make_comic_assets() -> NovelGameAssets:
-    return NovelGameAssets(
-        worldbook=Worldbook(
-            characters=[
-                GameCharacter(id='char_001', name='张三', role='主角', description='年轻人',
-                              traits=[], relationships=[]),
-                GameCharacter(id='char_002', name='李四', role='配角', description='老友',
-                              traits=[], relationships=[]),
-            ],
-            locations=[
-                GameLocation(id='loc_001', name='房间', description='一间普通房间'),
-            ],
-            items=[
-                GameItem(id='item_001', name='钥匙', description='一把旧钥匙', location='loc_001'),
-            ],
-            scenes=[
-                GameScene(
-                    scene_number=1, location='loc_001',
-                    characters_present=['char_001', 'char_002'],
-                    elements=[SceneElement(type='action', content='张三走进房间。')],
-                ),
-            ],
-            rules=[],
-        ),
-        initial_state=InitialGameState(
-            location='loc_001', inventory=[], present_characters=['char_001'], flags={},
-        ),
+def _comic_fixtures(with_alias=False):
+    plan = AdaptPlan(
+        novel_title='雪夜', source_provenance='原创测试文本',
+        target_finish='comic-slice', art_style='水墨',
+        episode_count=1, pages_per_episode=3, target_pages_total=3,
+        chapters=[ChapSlice(chapter_range='第1章', source_span='第1章',
+                            summary='雪夜城门', key_beats=['身份掩护'])],
+        adaptation_plan='大纲', locked_decisions=['画风水墨'], open_decisions=[],
     )
+    alias = []
+    if with_alias:
+        alias = [AliasCandidate(alias='老白', canonical='char_002',
+                                evidence='第2章称呼不一', action='pending')]
+    bibles = BiblesBundle(
+        story=StoryBible(core_drive='少年卷入权谋', main_arcs=['开局'],
+                         key_scenes=[KeyScene(scene='城门对峙', source_span='第1章',
+                                              stakes='身份暴露', playable=False)]),
+        characters=CharacterBible(
+            characters=[CharCard(id='char_001', name='阿衡', role='主角',
+                                 l1_prompt='披蓑衣背药半袋的少年',
+                                 reference_image=None, first_appearance='第1章',
+                                 aliases=[], notes='')],
+            alias_review=alias),
+        visual=VisualBible(style_statement='水墨晕染', palette='冷色调',
+                           line_work='细线', aspect='16:9',
+                           page_layout='九宫格', visual_targets=[]),
+        alias_review=alias,
+    )
+    panels = PanelScript(episode=1, pages=[
+        Page(page_no=1, panels=[
+            Panel(panel_no=1, panel_type='single', shot='中景',
+                  characters=['char_001'], action='雪夜北城门对峙',
+                  dialogue=[Line(speaker='char_001', text='我是郎中')],
+                  sfx=None, box=[0.0, 0.0, 1.0, 1.0],
+                  source_span='第1章', adapted=False)])])
+    briefs = BriefsBundle(episode=1, briefs=[
+        PageBrief(page_no=1,
+                  reference_locks=['visual-bible/char_001.png'],
+                  layout='九宫格', panel_directives=['格1：雪夜城门'],
+                  lettering=[Line(speaker='char_001', text='我是郎中')],
+                  image_prompt='雪夜北城门，水墨，少年立于城下', notes='')])
+    image = ImageTaskList(tasks=[
+        ImageTask(episode=1, page_no=1, panel_no=1,
+                  prompt='雪夜北城门，水墨', backend='none', size='1024x1024',
+                  seed=0, negative='对白、文字、水印')])
+    letter = LetteringPlan(episode=1, pages=[
+        PageLettering(page_no=1, boxes=[
+            TextBox(text='我是郎中', x=0.1, y=0.1, w=0.3, h=0.12, tail_to='char_001')])])
+    bind = BindManifest(episodes=1, total_pages=3, formats=['cbz'],
+                        pages_dir='pages', notes='出图后端未就绪，装订待页面就绪')
+    return plan, bibles, panels, briefs, image, letter, bind
 
 
-def test_comic():
+def _mock_agent(orc, fx):
+    plan, bibles, panels, briefs, image, letter, bind = fx
+    a = orc.agent
+    a.adapt = lambda title, text: plan
+    a.bible = lambda plan_, text: bibles
+    a.panels = lambda plan_, bibles_, ep, slice_, fp='': panels
+    a.briefs = lambda plan_, bibles_, panels_, ep, fp='': briefs
+    a.image = lambda briefs_, ep, fp='': image
+    a.letter = lambda briefs_, ep, fp='': letter
+    a.bind = lambda plan_, image_, eps_, fp='': bind
+
+
+def test_comic_pipeline():
     work = tempfile.mkdtemp()
     novel = path.join(work, 'novel.txt')
-    write_text(novel, '张三走进房间，看到李四坐在桌前。“你来了，”李四说。')
-    args = make_args(novel=novel, output=path.join(work, 'game'))
-
+    write_text(novel, '雪夜，北镇城门下，少年阿衡背着草药被甲士拦住。')
+    args = make_args(novel=novel, output=path.join(work, 'comic'),
+                      up_to='bind')
     orc = ComicOrchestrator(args)
-    assets = _make_comic_assets()
-    orc.agent.extract_assets = lambda novel_text: assets
-    orc.agent.runtime_turn = lambda *a, **k: WorldChange(
-        narration='李四抬头看向你，微微一笑。', game_over=True,
-    )
-
-    inputs = iter(['环顾四周', 'quit'])
-    import builtins
-    orig_input = builtins.input
-    builtins.input = lambda prompt='': next(inputs)
-    try:
-        orc.run()
-    finally:
-        builtins.input = orig_input
-
-    assert os.path.isfile(path.join(args.output, 'worldbook.json'))
-    assert os.path.isfile(path.join(args.output, 'initial_state.json'))
-    assert os.path.isfile(path.join(args.output, 'final_state.json'))
-    print('comic OK; files:', sorted(os.listdir(args.output)))
-
-
-def test_comic_extract_only():
-    work = tempfile.mkdtemp()
-    novel = path.join(work, 'novel.txt')
-    write_text(novel, '张三走进房间。')
-    args = make_args(novel=novel, output=path.join(work, 'game'), extract_only=True)
-
-    orc = ComicOrchestrator(args)
-    assets = _make_comic_assets()
-    orc.agent.extract_assets = lambda novel_text: assets
-    called = []
-
-    def _should_not_be_called(*a, **k):
-        called.append(True)
-        raise AssertionError('extract-only 模式不应调用运行时')
-
-    orc.agent.runtime_turn = _should_not_be_called
-    orc.agent.summarize_history = _should_not_be_called
-
+    _mock_agent(orc, _comic_fixtures())
     orc.run()
-
-    assert not called, 'extract-only 模式不应进入运行时循环'
-    assert os.path.isfile(path.join(args.output, 'worldbook.json'))
-    assert os.path.isfile(path.join(args.output, 'initial_state.json'))
-    assert not os.path.isfile(path.join(args.output, 'final_state.json'))
-    print('comic extract-only OK; files:', sorted(os.listdir(args.output)))
-
-
-# ── comic：硬规则裁判 ──────────────────────────────────────
+    for rel in ['adapt.json', 'bible.json', 'panels/ep001.json',
+                'panels/ep001.coverage.json', 'briefs/ep001.json',
+                'image/image-tasks.json', 'lettering/ep001.json',
+                'bind/MANIFEST.json', 'state.json']:
+        assert os.path.isfile(path.join(args.output, rel)), rel
+    print('comic pipeline OK; files:', sorted(os.listdir(args.output)))
 
 
-def test_comic_validate_change():
-    worldbook = Worldbook(
-        locations=[GameLocation(id='loc_001', name='房间', description='一间房间')],
-        characters=[GameCharacter(id='char_001', name='张三', role='主角', description='',
-                                  traits=[], relationships=[])],
-        items=[GameItem(id='item_001', name='钥匙', description='', location='loc_001')],
-        scenes=[], rules=[],
-    )
-    state = GameState(location='loc_001', inventory=['item_001'],
-                      present_characters=['char_001'], flags={})
-    illegal = '{"narration":"非法跳转","scene_change":"loc_999"}'
-    legal = '{"narration":"合法留在原地","scene_change":null}'
+def test_comic_skip_done():
+    """不覆盖已有产物：adapt 已存在则跳过（LLM 不再调用）。"""
+    work = tempfile.mkdtemp()
+    novel = path.join(work, 'novel.txt')
+    write_text(novel, '正文')
+    out = path.join(work, 'comic')
+    os.makedirs(out, exist_ok=True)
+    fx = _comic_fixtures()
+    plan, bibles, panels, briefs, image, letter, bind = fx
+    write_text(path.join(out, 'adapt.json'), plan.model_dump_json())
+    args = make_args(novel=novel, output=out, up_to='bind')
+    orc = ComicOrchestrator(args)
+    _mock_agent(orc, fx)
+    called = []
+    orc.agent.adapt = lambda *a, **k: (called.append('adapt'), plan)
+    orc.run()
+    assert not called, '不覆盖已有产物：adapt 已完成不应再调用 LLM'
+    assert os.path.isfile(path.join(out, 'panels/ep001.json'))
+    assert os.path.isfile(path.join(out, 'bind/MANIFEST.json'))
+    print('comic skip-done OK')
 
+
+# ── comic：分镜严格校验与回填（compile_chapter 风格）──────
+
+
+def test_comic_validate_panels():
+    """确定性校验：未知角色 / 非法归一化坐标 / 对白说话人未知 / 缺出处。"""
+    from BookerNovelTool.comic_agent import ComicAgent
     args = make_args(novel='/tmp/x.txt', output=tempfile.mkdtemp())
     agent = ComicAgent(args)
+    _, bibles, panels, _, _, _, _ = _comic_fixtures()
+    ok = ComicAgent._validate_panels(panels, bibles)
+    assert ok.valid, ok.issues
+
+    bad_char = PanelScript(episode=1, pages=[
+        Page(page_no=1, panels=[
+            Panel(panel_no=1, action='a', characters=['char_999'],
+                  source_span='第1章')])])
+    bad_box = PanelScript(episode=1, pages=[
+        Page(page_no=1, panels=[
+            Panel(panel_no=1, action='a', box=[0.9, 0.0, 0.1, 1.0],
+                  source_span='第1章')])])
+    bad_line = PanelScript(episode=1, pages=[
+        Page(page_no=1, panels=[
+            Panel(panel_no=1, action='a',
+                  dialogue=[Line(speaker='char_999', text='x')], source_span='第1章')])])
+    assert not ComicAgent._validate_panels(bad_char, bibles).valid
+    assert not ComicAgent._validate_panels(bad_box, bibles).valid
+    assert not ComicAgent._validate_panels(bad_line, bibles).valid
+    print('comic validate_panels OK')
+
+
+def test_comic_panel_backfill():
+    """分镜校验失败 → 回填 LLM 修复（≤max_fix 次）。"""
+    from BookerNovelTool.comic_agent import ComicAgent
+    args = make_args(novel='/tmp/x.txt', output=tempfile.mkdtemp())
+    agent = ComicAgent(args)
+    _, bibles, good, _, _, _, _ = _comic_fixtures()
+    bad = PanelScript(episode=1, pages=[
+        Page(page_no=1, panels=[
+            Panel(panel_no=1, action='a', characters=['char_999'],
+                  source_span='第1章')])])
+    results = iter([bad, good])
     calls = {'n': 0}
 
-    def fake_llm(ques, model_name, args_, parse_output=None):
+    def fake_call_phase(pmt, model, key, input_fingerprint='', **ctx):
         calls['n'] += 1
-        raw = illegal if calls['n'] == 1 else legal
-        return parse_output(f'```json\n{raw}\n```')
+        return next(results)
 
-    agent.llm.ask_chatgpt_retry = fake_llm
-    vresults = iter([
-        ValidationResult(valid=False, reason='scene_change loc_999 不存在',
-                         fixes=['将 scene_change 改为 loc_001 或 null']),
-        ValidationResult(valid=True),
-    ])
-    agent.validate_change = lambda wb, st, ch: next(vresults)
-
-    change = agent.runtime_turn(worldbook, state, '', '', '测试输入')
-    assert change.scene_change is None, change
-    assert calls['n'] == 2, f'期望 LLM 被回填重写一次，实际调用 {calls["n"]} 次'
-    print('comic validate_change OK')
+    agent._call_phase = fake_call_phase
+    out = agent.panels(plan=None, bibles=bibles, episode=1,
+                       chapter_slice='[]')
+    assert out is good, '回填后应返回合法分镜'
+    assert calls['n'] == 2, f'期望 1 次无效 + 1 次合法 = 2 次，实际 {calls["n"]}'
+    print('comic panel backfill OK')
 
 
-# ── comic：--resume 可恢复运行时 ───────────────────────────
+# ── comic：审批门禁（--gate + --approve）──────────────────
 
 
-def test_comic_resume():
+def test_comic_gate():
+    """gate 模式：bible 未获人工确认则停在 bible；--approve 放行后继续。"""
     work = tempfile.mkdtemp()
-    out = path.join(work, 'game')
-    os.makedirs(out, exist_ok=True)
-    assets = _make_comic_assets()
-    write_text(path.join(out, 'worldbook.json'),
-               json.dumps(assets.worldbook.model_dump(mode="json"), ensure_ascii=False))
-    write_text(path.join(out, 'initial_state.json'),
-               json.dumps(assets.initial_state.model_dump(mode="json"), ensure_ascii=False))
-    final_state = {
-        "location": "loc_002", "inventory": ["item_001"],
-        "present_characters": ["char_001"],
-        "relationships": {"char_002": 0.5},
-        "flags": {"met": True}, "rolling_summary": "已恢复测试", "turn": 7,
-    }
-    write_text(path.join(out, 'final_state.json'), json.dumps(final_state, ensure_ascii=False))
-    args = make_args(novel=path.join(work, 'novel.txt'), output=out, resume=True)
-    write_text(args.novel, 'x')
+    novel = path.join(work, 'novel.txt')
+    write_text(novel, '正文')
+    out = path.join(work, 'comic')
+    fx = _comic_fixtures()
+
+    # 第一次：gate 且不 approve → 停在 bible，不产 panels
+    args1 = make_args(novel=novel, output=out, up_to='bind', gate=True)
+    orc1 = ComicOrchestrator(args1)
+    _mock_agent(orc1, fx)
+    orc1.run()
+    assert not os.path.isfile(path.join(out, 'panels/ep001.json')), '未审批不应产出下游'
+    assert os.path.isfile(path.join(out, 'bible.json'))
+    state = json.loads(open(path.join(out, 'state.json'), encoding='utf8').read())
+    assert '审批' in state['next_hint'] or 'approve' in state['next_hint'], state['next_hint']
+
+    # 第二次：gate + --approve all → 放行门禁，跑完到 bind
+    args2 = make_args(novel=novel, output=out, up_to='bind', gate=True, approve='all')
+    orc2 = ComicOrchestrator(args2)
+    _mock_agent(orc2, fx)
+    orc2.run()
+    assert os.path.isfile(path.join(out, 'panels/ep001.json'))
+    assert os.path.isfile(path.join(out, 'bind/MANIFEST.json'))
+    print('comic gate OK')
+
+
+# ── comic：别名变体不静默（--review-aliases）──────────────
+
+
+def test_comic_alias_pause():
+    """bible 有 pending 别名变体 → review 模式停在 bible，不静默合并。"""
+    work = tempfile.mkdtemp()
+    novel = path.join(work, 'novel.txt')
+    write_text(novel, '正文')
+    out = path.join(work, 'comic')
+    fx = _comic_fixtures(with_alias=True)
+    args = make_args(novel=novel, output=out, up_to='bind', review_aliases=True)
     orc = ComicOrchestrator(args)
-    captured = {}
-    orc.step_run_game = lambda s, a: (captured.update(state=s), s)
+    _mock_agent(orc, fx)
     orc.run()
-    s = captured['state']
-    assert s.location == 'loc_002', s
-    assert s.turn == 7, s
-    assert s.rolling_summary == '已恢复测试', s
-    assert s.relationships.get('char_002') == 0.5, s
-    print('comic resume OK')
-
-
-# ── comic：--approve-worldbook 资产审批 ────────────────────
-
-
-def test_comic_approve_worldbook_reject():
-    work = tempfile.mkdtemp()
-    novel = path.join(work, 'novel.txt')
-    write_text(novel, '张三走进房间。')
-    out = path.join(work, 'game')
-    args = make_args(novel=novel, output=out, approve_worldbook=True)
-    orc = ComicOrchestrator(args)
-    assets = _make_comic_assets()
-    orc.agent.extract_assets = lambda novel_text: assets
-    called = []
-    orc.step_run_game = lambda s, a: called.append(True)
-    import builtins
-    orig_input = builtins.input
-    builtins.input = lambda prompt='': 'n'
-    try:
-        orc.run()
-    finally:
-        builtins.input = orig_input
-    assert not called, 'approve-worldbook 拒绝后不应进入运行时'
-    assert path.isfile(path.join(out, 'worldbook.json'))
-    assert not path.isfile(path.join(out, 'final_state.json'))
-    print('comic approve-worldbook reject OK')
-
-
-def test_comic_approve_worldbook_accept():
-    work = tempfile.mkdtemp()
-    novel = path.join(work, 'novel.txt')
-    write_text(novel, '张三走进房间。')
-    out = path.join(work, 'game')
-    args = make_args(novel=novel, output=out, approve_worldbook=True)
-    orc = ComicOrchestrator(args)
-    assets = _make_comic_assets()
-    orc.agent.extract_assets = lambda novel_text: assets
-    orc.agent.runtime_turn = lambda *a, **k: WorldChange(narration='结束', game_over=True)
-    called = []
-    orc.step_run_game = lambda s, a: called.append(True)
-    import builtins
-    orig_input = builtins.input
-    builtins.input = lambda prompt='': 'y'
-    try:
-        orc.run()
-    finally:
-        builtins.input = orig_input
-    assert called, 'approve-worldbook 确认后应进入运行时'
-    print('comic approve-worldbook accept OK')
+    assert os.path.isfile(path.join(out, 'bible.json'))
+    assert not os.path.isfile(path.join(out, 'panels/ep001.json')), '别名未处置不应放行下游'
+    state = json.loads(open(path.join(out, 'state.json'), encoding='utf8').read())
+    assert any(a['alias'] == '老白' for a in state['pending_alias_review']), state
+    print('comic alias-pause OK')
 
 
 if __name__ == '__main__':
     test_write_novel()
     test_gts_fiction()
-    test_comic()
-    test_comic_extract_only()
-    test_comic_validate_change()
-    test_comic_resume()
-    test_comic_approve_worldbook_reject()
-    test_comic_approve_worldbook_accept()
+    test_comic_pipeline()
+    test_comic_skip_done()
+    test_comic_validate_panels()
+    test_comic_panel_backfill()
+    test_comic_gate()
+    test_comic_alias_pause()
     print('ALL INTEGRATION TESTS PASSED')

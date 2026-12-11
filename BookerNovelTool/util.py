@@ -20,7 +20,7 @@ def gen_objs_md5(*args):
     return '_'.join(md5(o) for o in args)
 
 def render_prompt(prompt: str, **kw):
-    return re.sub(r"{(\w+)}", lambda g: kw.get(g.group(1), g.group(0)), prompt)
+    return re.sub(r"{(\w+)}", lambda g: str(kw.get(g.group(1), g.group(0))), prompt)
 
 def json_dump_model(obj) -> str:
     """将对象（含 pydantic 模型/列表）序列化为 JSON 字符串。"""
