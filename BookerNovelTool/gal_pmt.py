@@ -115,11 +115,10 @@ PMT_MERGE_ENTITIES = """你是小说世界书编辑，任务是把多章抽取�
 【合并规则】
 1. 角色去重：同名角色（或明显为同一人的不同称呼）合并为一张卡，保留 id 为第一次出现的 id，name 以最常用名称为准，description 取最详尽版本，traits 取并集，voice 保留第一条原文台词样本，knowledge_scope 取并集，relationships 取并集并去重。
 2. 地点去重：同名地点合并，connections 取并集，items 取并集。
-3. 从全书文本中进一步提取世界硬规则（rules，如“此门需钥匙”）与势力（factions），每条规则一句简短中文。
+3. 归纳世界硬规则（rules，如“此门需钥匙”）与势力（factions）：仅依据上方角色卡/地点卡的关系（relationships）、物品（items）、连接（connections）与描述归纳，每条一句简短中文；卡片中未体现的一律不得臆造。
 4. 所有 id 统一重编：角色 char_001…，地点 loc_001…，场景中的 characters_present/location_id 引用新 id。
 
 【输入】
-全书文本：{full_text}
 各章角色卡 JSON：{chapter_characters}
 各章地点卡 JSON：{chapter_locations}
 

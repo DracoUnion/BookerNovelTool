@@ -219,7 +219,6 @@ class GalParseOrchestrator:
             )
         logger.info('🧩 跨章实体合并去重')
         return self.agent.merge_entities(
-            full_text,
             [p['characters'] for p in per_chapter],
             [p['locations'] for p in per_chapter],
         )

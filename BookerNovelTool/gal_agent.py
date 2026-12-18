@@ -25,7 +25,7 @@ from .gal_pmt import (
 )
 from .openai import OpenAIClient
 from .util import (
-    gen_objs_md5, json_dump_model, md5, read_yaml_model, render_prompt,
+    gen_objs_md5, json_dump_model, read_yaml_model, render_prompt,
     write_yaml_model, ext_code_block,
 )
 
@@ -152,20 +152,23 @@ class GalAgent:
 
     def merge_entities(
         self,
-        full_text: str,
         chapter_characters: List[List[CharacterCard]],
         chapter_locations: List[List[Location]],
     ) -> WorldBook:
-        """跨章去重合并角色/地点，产出世界书（PMT_MERGE_ENTITIES，温度 0.1）。"""
+        """跨章去重合并角色/地点，产出世界书（PMT_MERGE_ENTITIES，温度 0.1）。
+
+        仅依据各章已抽取的卡片去重合并（卡片自带 description/relationships/
+        items/connections），不再回灌全书文本——整书输入过大，易被服务端
+        内容审查拒绝（HTTP 422）。source_hash 由编排器统一掌舵，此处占位为空串。
+        """
         result = self._call_structured(
             PMT_MERGE_ENTITIES, _WorldBookOut, 'merge_entities',
-            full_text=full_text,
             chapter_characters=json_dump_model(chapter_characters),
             chapter_locations=json_dump_model(chapter_locations),
         )
         return WorldBook(
             title=result.title,
-            source_hash=md5(full_text),
+            source_hash='',
             characters=result.characters,
             locations=result.locations,
             rules=result.rules,
