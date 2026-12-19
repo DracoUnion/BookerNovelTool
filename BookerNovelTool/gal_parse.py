@@ -304,49 +304,32 @@ class GalParseOrchestrator:
         u_chars = _dedup_characters(all_chars)
         u_locs = _dedup_locations(all_locs)
         logger.info(f'  按名字去重：角色 {len(all_chars)}→{len(u_chars)}，地点 {len(all_locs)}→{len(u_locs)}')
-        # 2) 分批：把角色卡和地点卡混在一起按字节上限贪心切分，确保每批
+        # 2) 分批：按实际 JSON 字节累加贪心切分，确保每批
         #    （角色 JSON + 地点 JSON 合计）严格 <= cap，避免触发 422 或超时。
-        #    使用 json_dump_model([card]) 的完整长度作为单卡估算（比在列表中
-        #    拆开时多算一对括号，故偏保守，能保证实际批次不超限）。
+        #    每次拟加入一张卡前都算一次真实列表长度，100% 准确，无需估算。
         cap = int(getattr(self.args, 'merge_limit', self.MERGE_LIMIT_DEFAULT))
         total = len(json_dump_model(u_chars)) + len(json_dump_model(u_locs))
-        tagged = [('c', c, len(json_dump_model([c]))) for c in u_chars] + \
-                 [('l', l, len(json_dump_model([l]))) for l in u_locs]
         c_chunks: List[List[CharacterCard]] = [[]]
         l_chunks: List[List[Location]] = [[]]
-        cur = 0
-        for typ, card, size in tagged:
-            if cur + size > cap and cur > 0:
-                c_chunks.append([])
-                l_chunks.append([])
-                cur = 0
-            if typ == 'c':
-                c_chunks[-1].append(card)
+        for c in u_chars:
+            trial_c = c_chunks[-1] + [c]
+            trial_l = l_chunks[-1]
+            if len(json_dump_model(trial_c)) + len(json_dump_model(trial_l)) <= cap:
+                c_chunks[-1] = trial_c
             else:
-                l_chunks[-1].append(card)
-            cur += size
+                c_chunks.append([c])
+                l_chunks.append([])
+        for l in u_locs:
+            trial_c = c_chunks[-1]
+            trial_l = l_chunks[-1] + [l]
+            if len(json_dump_model(trial_c)) + len(json_dump_model(trial_l)) <= cap:
+                l_chunks[-1] = trial_l
+            else:
+                c_chunks.append([])
+                l_chunks.append([l])
         # 去掉末尾可能的空批
         if not c_chunks[-1] and not l_chunks[-1]:
             c_chunks.pop(); l_chunks.pop()
-        # 验证每批实际大小不超过 cap，超限则进一步拆分（兜底）
-        verified_c: List[List[CharacterCard]] = []
-        verified_l: List[List[Location]] = []
-        for i in range(len(c_chunks)):
-            cc, ll = c_chunks[i], l_chunks[i]
-            while True:
-                sz = len(json_dump_model(cc)) + len(json_dump_model(ll))
-                if sz <= cap or (not cc and not ll):
-                    break
-                # 拆分：把 cc/ll 各对半分，前半留在当前批，后半入新批
-                mid_c = max(1, len(cc) // 2) if cc else 0
-                mid_l = max(1, len(ll) // 2) if ll else 0
-                verified_c.append(cc[:mid_c])
-                verified_l.append(ll[:mid_l])
-                cc = cc[mid_c:]
-                ll = ll[mid_l:]
-            verified_c.append(cc)
-            verified_l.append(ll)
-        c_chunks, l_chunks = verified_c, verified_l
         n_batches = len(c_chunks)
         if n_batches > 1:
             batch_sizes = [
