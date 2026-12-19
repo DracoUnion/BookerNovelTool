@@ -18,7 +18,7 @@ from .gal_pmt import (
     PMT_EXTRACT_CHARACTERS,
     PMT_EXTRACT_LOCATIONS,
     PMT_EXTRACT_SCENES,
-    PMT_MERGE_ENTITIES,
+    PMT_MERGE_BATCH,
     PMT_RUNTIME_DIRECTOR,
     PMT_RUNTIME_SUMMARY,
     PMT_VALIDATE_CHANGE,
@@ -150,29 +150,21 @@ class GalAgent:
         )
         return result.locations
 
-    def merge_entities(
+    def merge_batch(
         self,
-        chapter_characters: List[List[CharacterCard]],
-        chapter_locations: List[List[Location]],
-    ) -> WorldBook:
-        """跨章去重合并角色/地点，产出世界书（PMT_MERGE_ENTITIES，温度 0.1）。
+        characters: List[CharacterCard],
+        locations: List[Location],
+    ) -> _WorldBookOut:
+        """分批合并一批（已按名字去重的）角色卡/地点卡：归并别名、归纳 rules/factions。
 
-        仅依据各章已抽取的卡片去重合并（卡片自带 description/relationships/
-        items/connections），不再回灌全书文本——整书输入过大，易被服务端
-        内容审查拒绝（HTTP 422）。source_hash 由编排器统一掌舵，此处占位为空串。
+        每批 JSON 量级由编排器控制，确保不超过服务端内容审查上限（否则 422）。
+        输入/输出带 YAML 缓存（key 'merge_batch'），重跑命中缓存不再调 LLM。
+        保留输入 id、不重编号；最终 id 由编排器统一重编。任一批可能为空列表。
         """
-        result = self._call_structured(
-            PMT_MERGE_ENTITIES, _WorldBookOut, 'merge_entities',
-            chapter_characters=json_dump_model(chapter_characters),
-            chapter_locations=json_dump_model(chapter_locations),
-        )
-        return WorldBook(
-            title=result.title,
-            source_hash='',
-            characters=result.characters,
-            locations=result.locations,
-            rules=result.rules,
-            factions=result.factions,
+        return self._call_structured(
+            PMT_MERGE_BATCH, _WorldBookOut, 'merge_batch',
+            chapter_characters=json_dump_model(characters),
+            chapter_locations=json_dump_model(locations),
         )
 
     # ── 步骤 2：运行时单回合（不缓存，每回合状态不同）──────────

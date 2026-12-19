@@ -11,10 +11,10 @@ from typing import Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .gal_agent import GalAgent
-from .gal_models import AssetsBundle, GameState, WorldBook
+from .gal_models import AssetsBundle, GameState, WorldBook, CharacterCard, Location
 from .novel_anls import extract_text_from_epub
 from .novel_anls_models import Chapter
-from .util import md5, read_text, write_text
+from .util import md5, read_text, write_text, json_dump_model
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,86 @@ def _parse_range(rng: Optional[str]) -> Tuple[Optional[int], Optional[int]]:
     return None, None
 
 
+def _uniq(items, key=None) -> List:
+    """保序去重。key 为 None 按元素本身（需可哈希），否则按 key(it)。"""
+    seen = set()
+    out: List = []
+    for it in items:
+        k = it if key is None else key(it)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(it)
+    return out
+
+
+def _dedup_characters(cards: List[CharacterCard]) -> List[CharacterCard]:
+    """按 name 精确去重：同名角色合并为一张——traits/knowledge_scope/relationships
+    取并集，description 取最详尽版本，voice 保留首条，id 保留最早出现者。"""
+    out: Dict[str, CharacterCard] = {}
+    for c in cards:
+        k = (c.name or '').strip()
+        if k not in out:
+            out[k] = c
+        else:
+            base = out[k]
+            base.traits = _uniq(list(base.traits) + list(c.traits))
+            base.knowledge_scope = _uniq(list(base.knowledge_scope) + list(c.knowledge_scope))
+            base.relationships = _uniq(
+                list(base.relationships) + list(c.relationships),
+                key=lambda r: (r.target_id, r.relation),
+            )
+            if len(c.description) > len(base.description):
+                base.description = c.description
+            if not base.voice and c.voice:
+                base.voice = c.voice
+    return list(out.values())
+
+
+def _dedup_locations(locs: List[Location]) -> List[Location]:
+    """按 name 精确去重：同名地点合并——connections/items 取并集，description 取最详尽版本。"""
+    out: Dict[str, Location] = {}
+    for l in locs:
+        k = (l.name or '').strip()
+        if k not in out:
+            out[k] = l
+        else:
+            base = out[k]
+            base.connections = _uniq(list(base.connections) + list(l.connections))
+            base.items = _uniq(list(base.items) + list(l.items))
+            if len(l.description) > len(base.description):
+                base.description = l.description
+    return list(out.values())
+
+
+def _renumber_worldbook(wb: WorldBook) -> None:
+    """把世界书角色/地点 id 重编为密集 char_001…/loc_001…，并重写内部交叉引用。
+
+    原 id 是各章局部 id（跨章会冲突），合并后必须重编为全局唯一。
+    relationships.target_id 与 locations.connections 按旧 id 映射到新 id；
+    无法解析的目标（对应实体已被去重丢弃）直接剔除。原地修改，尽力而为。
+    """
+    c_map: Dict[str, str] = {}
+    for i, c in enumerate(wb.characters, 1):
+        c_map.setdefault(c.id, f'char_{i:03d}')
+    for i, c in enumerate(wb.characters, 1):
+        c.id = f'char_{i:03d}'
+        kept = []
+        for r in c.relationships:
+            nt = c_map.get(r.target_id)
+            if nt is None:
+                continue
+            r.target_id = nt
+            kept.append(r)
+        c.relationships = kept
+    l_map: Dict[str, str] = {}
+    for i, l in enumerate(wb.locations, 1):
+        l_map.setdefault(l.id, f'loc_{i:03d}')
+    for i, l in enumerate(wb.locations, 1):
+        l.id = f'loc_{i:03d}'
+        l.connections = [l_map[c] for c in l.connections if c in l_map]
+
+
 class GalParseOrchestrator:
     """gal-parse 编排器：加载小说 → 分章抽取（并发） → 实体合并 → 保存资产包。"""
 
@@ -117,6 +197,7 @@ class GalParseOrchestrator:
         self.concurrency = int(getattr(args, 'concurrency', 4))
         self.skip_existing = bool(getattr(args, 'skip_existing', False))
         self.no_merge = bool(getattr(args, 'no_merge', False))
+        self.merge_limit = int(getattr(args, 'merge_limit', 35_000))
         os.makedirs(self.output_dir, exist_ok=True)
 
     # ── 步骤 1：加载小说 ──────────────────────────────────
@@ -195,33 +276,96 @@ class GalParseOrchestrator:
 
     # ── 步骤 3：跨章实体合并 ──────────────────────────────
 
+    # 单次 LLM 合并请求的字节预算：服务端内容审查对 ≥~1M 字符输入返回 422，
+    # 故把（名字去重后的）卡片拆批，使单批请求稳定低于上限。
+    MERGE_LIMIT_DEFAULT = 35_000
+
     def step_merge_entities(
         self,
         full_text: str,
         per_chapter: List[dict],
     ):
+        title = (getattr(self.args, 'book_title', None)
+                 or path.splitext(path.basename(self.input_path))[0])
         if self.no_merge:
-            logger.info('⏭ --no-merge：跳过实体合并')
-            characters = [ch for p in per_chapter for ch in p['characters']]
-            locations = [loc for p in per_chapter for loc in p['locations']]
-            # 简单去重：同 id 保留第一个
-            seen_c, seen_l = set(), set()
-            characters = [c for c in characters if not (c.id in seen_c or seen_c.add(c.id))]
-            locations = [l for l in locations if not (l.id in seen_l or seen_l.add(l.id))]
-            from .gal_models import WorldBook
-            return WorldBook(
-                title=getattr(self.args, 'book_title', None) or path.splitext(
-                    path.basename(self.input_path)
-                )[0],
-                source_hash=md5(full_text),
-                characters=characters,
-                locations=locations,
-            )
+            logger.info('⏭ --no-merge：跳过 LLM 实体合并，仅本地按名字去重')
+            characters = _dedup_characters([ch for p in per_chapter for ch in p['characters']])
+            locations = _dedup_locations([loc for p in per_chapter for loc in p['locations']])
+            wb = WorldBook(title=title, source_hash=md5(full_text),
+                           characters=characters, locations=locations,
+                           rules=[], factions=[])
+            _renumber_worldbook(wb)
+            return wb
+
         logger.info('🧩 跨章实体合并去重')
-        return self.agent.merge_entities(
-            [p['characters'] for p in per_chapter],
-            [p['locations'] for p in per_chapter],
+        all_chars = [c for p in per_chapter for c in p['characters']]
+        all_locs = [l for p in per_chapter for l in p['locations']]
+        # 1) Python 预去重：按名字合并同名卡，把 6000+ 张压到实际实体数
+        u_chars = _dedup_characters(all_chars)
+        u_locs = _dedup_locations(all_locs)
+        logger.info(f'  按名字去重：角色 {len(all_chars)}→{len(u_chars)}，地点 {len(all_locs)}→{len(u_locs)}')
+        # 2) 分批：把角色卡和地点卡混在一起按字节上限贪心切分，确保每批
+        #    （角色 JSON + 地点 JSON 合计）严格 <= cap，避免触发 422 或超时。
+        cap = int(getattr(self.args, 'merge_limit', self.MERGE_LIMIT_DEFAULT))
+        total = len(json_dump_model(u_chars)) + len(json_dump_model(u_locs))
+        tagged = [('c', c, max(1, len(json_dump_model([c])) - 2)) for c in u_chars] + \
+                 [('l', l, max(1, len(json_dump_model([l])) - 2)) for l in u_locs]
+        c_chunks: List[List[CharacterCard]] = [[]]
+        l_chunks: List[List[Location]] = [[]]
+        cur = 0
+        for typ, card, size in tagged:
+            if cur + size >= cap and cur > 0:
+                c_chunks.append([])
+                l_chunks.append([])
+                cur = 0
+            if typ == 'c':
+                c_chunks[-1].append(card)
+            else:
+                l_chunks[-1].append(card)
+            cur += size
+        # 去掉末尾可能的空批
+        if not c_chunks[-1] and not l_chunks[-1]:
+            c_chunks.pop(); l_chunks.pop()
+        n_batches = len(c_chunks)
+        if n_batches > 1:
+            batch_sizes = [
+                len(json_dump_model(a)) + len(json_dump_model(b))
+                for a, b in zip(c_chunks, l_chunks)
+            ]
+            logger.info(
+                f'  合并请求 {total:,} 字超限，拆为 {n_batches} 批 LLM 合并，'
+                f'单批约 {min(batch_sizes):,}~{max(batch_sizes):,} 字（上限 {cap:,}）'
+            )
+        merged_c: List[CharacterCard] = []
+        merged_l: List[Location] = []
+        rules: List[str] = []
+        factions: List[str] = []
+        for i in range(n_batches):
+            logger.info(f'   合并批次 {i + 1}/{n_batches} '
+                        f'({len(json_dump_model(c_chunks[i])) + len(json_dump_model(l_chunks[i])):,} 字)')
+            try:
+                part = self.agent.merge_batch(c_chunks[i], l_chunks[i])
+            except Exception as ex:
+                logger.error(f'   批次 {i + 1}/{n_batches} LLM 合并失败：{ex}')
+                raise
+            merged_c += part.characters
+            merged_l += part.locations
+            rules += part.rules
+            factions += part.factions
+        # 3) 批间再按名字去重 + 规则/势力字符串去重 + 统一重编号
+        merged_c = _dedup_characters(merged_c)
+        merged_l = _dedup_locations(merged_l)
+        wb = WorldBook(
+            title=title, source_hash='',  # source_hash 由 run() 统一掌舵
+            characters=merged_c, locations=merged_l,
+            rules=_uniq(rules), factions=_uniq(factions),
         )
+        _renumber_worldbook(wb)
+        logger.info(
+            f'✅ 合并完成：角色 {len(merged_c)}，地点 {len(merged_l)}，'
+            f'规则 {len(wb.rules)}，势力 {len(wb.factions)}'
+        )
+        return wb
 
     # ── 步骤 4：构建初始状态 ──────────────────────────────
 
@@ -527,7 +671,11 @@ def reg_subparser(subparsers):
         "--concurrency", type=int, default=4, help="章节并发解析数，默认 4"
     )
     parser.add_argument(
-        "--no-merge", action="store_true", help="跳过跨章实体合并（调试用）"
+        "--no-merge", action="store_true", help="跳过 LLM 实体合并，仅本地按名字去重（调试用）"
+    )
+    parser.add_argument(
+        "-ml", "--merge-limit", type=int, default=35000,
+        help="单次 LLM 实体合并请求的卡片 JSON 字节上限，超限自动拆批（默认 35000）",
     )
     parser.add_argument(
         "--validate", action="store_true",

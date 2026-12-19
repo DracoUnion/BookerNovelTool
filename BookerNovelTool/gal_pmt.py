@@ -108,15 +108,14 @@ PMT_EXTRACT_LOCATIONS = """你是小说解构专家，任务是从以下章节�
 ```
 """
 
-# ── 跨章实体合并 ─────────────────────────────────────────────
+# ── 跨章实体合并（分批；输入已按名字去重）─────────────────────────
 
-PMT_MERGE_ENTITIES = """你是小说世界书编辑，任务是把多章抽取出的角色卡与地点卡合并去重，产出统一的世界书。
+PMT_MERGE_BATCH = """你是小说世界书编辑。输入是**已按名字去重**后的角色卡与地点卡（JSON 列表，任一项可能为空，因为大批量数据会分批送入）。请完成：
 
-【合并规则】
-1. 角色去重：同名角色（或明显为同一人的不同称呼）合并为一张卡，保留 id 为第一次出现的 id，name 以最常用名称为准，description 取最详尽版本，traits 取并集，voice 保留第一条原文台词样本，knowledge_scope 取并集，relationships 取并集并去重。
-2. 地点去重：同名地点合并，connections 取并集，items 取并集。
-3. 归纳世界硬规则（rules，如“此门需钥匙”）与势力（factions）：仅依据上方角色卡/地点卡的关系（relationships）、物品（items）、连接（connections）与描述归纳，每条一句简短中文；卡片中未体现的一律不得臆造。
-4. 所有 id 统一重编：角色 char_001…，地点 loc_001…，场景中的 characters_present/location_id 引用新 id。
+【任务】
+1. 归并别名：把仍是同一实体的不同称呼/别名（名字不完全相同但明显是同一人/同一地）归并为一张卡——name 取最常用名称，保留最早出现的 id，description 取最详尽版本，traits / knowledge_scope / relationships（角色）或 items / connections（地点）取并集并去重，voice 保留第一条。
+2. 归纳世界硬规则（rules，如“此门需钥匙”）与势力（factions）：仅依据卡片中的关系（relationships）、物品（items）、连接（connections）与描述归纳，每条一句简短中文；卡片中未体现的一律不得臆造。
+3. 保留输入的 id，**不要重编号**（最终 id 由程序统一重编）。
 
 【输入】
 各章角色卡 JSON：{chapter_characters}
