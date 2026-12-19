@@ -306,15 +306,17 @@ class GalParseOrchestrator:
         logger.info(f'  按名字去重：角色 {len(all_chars)}→{len(u_chars)}，地点 {len(all_locs)}→{len(u_locs)}')
         # 2) 分批：把角色卡和地点卡混在一起按字节上限贪心切分，确保每批
         #    （角色 JSON + 地点 JSON 合计）严格 <= cap，避免触发 422 或超时。
+        #    使用 json_dump_model([card]) 的完整长度作为单卡估算（比在列表中
+        #    拆开时多算一对括号，故偏保守，能保证实际批次不超限）。
         cap = int(getattr(self.args, 'merge_limit', self.MERGE_LIMIT_DEFAULT))
         total = len(json_dump_model(u_chars)) + len(json_dump_model(u_locs))
-        tagged = [('c', c, max(1, len(json_dump_model([c])) - 2)) for c in u_chars] + \
-                 [('l', l, max(1, len(json_dump_model([l])) - 2)) for l in u_locs]
+        tagged = [('c', c, len(json_dump_model([c]))) for c in u_chars] + \
+                 [('l', l, len(json_dump_model([l]))) for l in u_locs]
         c_chunks: List[List[CharacterCard]] = [[]]
         l_chunks: List[List[Location]] = [[]]
         cur = 0
         for typ, card, size in tagged:
-            if cur + size >= cap and cur > 0:
+            if cur + size > cap and cur > 0:
                 c_chunks.append([])
                 l_chunks.append([])
                 cur = 0
@@ -326,6 +328,25 @@ class GalParseOrchestrator:
         # 去掉末尾可能的空批
         if not c_chunks[-1] and not l_chunks[-1]:
             c_chunks.pop(); l_chunks.pop()
+        # 验证每批实际大小不超过 cap，超限则进一步拆分（兜底）
+        verified_c: List[List[CharacterCard]] = []
+        verified_l: List[List[Location]] = []
+        for i in range(len(c_chunks)):
+            cc, ll = c_chunks[i], l_chunks[i]
+            while True:
+                sz = len(json_dump_model(cc)) + len(json_dump_model(ll))
+                if sz <= cap or (not cc and not ll):
+                    break
+                # 拆分：把 cc/ll 各对半分，前半留在当前批，后半入新批
+                mid_c = max(1, len(cc) // 2) if cc else 0
+                mid_l = max(1, len(ll) // 2) if ll else 0
+                verified_c.append(cc[:mid_c])
+                verified_l.append(ll[:mid_l])
+                cc = cc[mid_c:]
+                ll = ll[mid_l:]
+            verified_c.append(cc)
+            verified_l.append(ll)
+        c_chunks, l_chunks = verified_c, verified_l
         n_batches = len(c_chunks)
         if n_batches > 1:
             batch_sizes = [
@@ -336,6 +357,7 @@ class GalParseOrchestrator:
                 f'  合并请求 {total:,} 字超限，拆为 {n_batches} 批 LLM 合并，'
                 f'单批约 {min(batch_sizes):,}~{max(batch_sizes):,} 字（上限 {cap:,}）'
             )
+            assert all(s <= cap for s in batch_sizes), f'批次超限：{batch_sizes}'
         merged_c: List[CharacterCard] = []
         merged_l: List[Location] = []
         rules: List[str] = []
