@@ -197,7 +197,7 @@ class GalParseOrchestrator:
         self.concurrency = int(getattr(args, 'concurrency', 4))
         self.skip_existing = bool(getattr(args, 'skip_existing', False))
         self.no_merge = bool(getattr(args, 'no_merge', False))
-        self.merge_limit = int(getattr(args, 'merge_limit', 35_000))
+        self.merge_limit = int(getattr(args, 'merge_limit', 100_000))
         os.makedirs(self.output_dir, exist_ok=True)
 
     # ── 步骤 1：加载小说 ──────────────────────────────────
@@ -278,7 +278,9 @@ class GalParseOrchestrator:
 
     # 单次 LLM 合并请求的字节预算：服务端内容审查对 ≥~1M 字符输入返回 422，
     # 故把（名字去重后的）卡片拆批，使单批请求稳定低于上限。
-    MERGE_LIMIT_DEFAULT = 35_000
+    # 单张合并后的卡片可能因 traits/knowledge_scope/relationships 并集而膨胀，
+    # 若单张超过 cap 会单独成一批并打印警告（单张卡片无法拆分）。
+    MERGE_LIMIT_DEFAULT = 100_000
 
     def step_merge_entities(
         self,
@@ -340,7 +342,12 @@ class GalParseOrchestrator:
                 f'  合并请求 {total:,} 字超限，拆为 {n_batches} 批 LLM 合并，'
                 f'单批约 {min(batch_sizes):,}~{max(batch_sizes):,} 字（上限 {cap:,}）'
             )
-            assert all(s <= cap for s in batch_sizes), f'批次超限：{batch_sizes}'
+            oversized = [s for s in batch_sizes if s > cap]
+            if oversized:
+                logger.warning(
+                    f'⚠ {len(oversized)} 批次超过 {cap:,} 字上限（最大 {max(oversized):,} 字，'
+                    f'系单张合并卡片过大无法拆分），仍将发送，单张卡片远小于服务端 422 阈值'
+                )
         merged_c: List[CharacterCard] = []
         merged_l: List[Location] = []
         rules: List[str] = []
@@ -679,8 +686,8 @@ def reg_subparser(subparsers):
         "--no-merge", action="store_true", help="跳过 LLM 实体合并，仅本地按名字去重（调试用）"
     )
     parser.add_argument(
-        "-ml", "--merge-limit", type=int, default=35000,
-        help="单次 LLM 实体合并请求的卡片 JSON 字节上限，超限自动拆批（默认 35000）",
+        "-ml", "--merge-limit", type=int, default=100000,
+        help="单次 LLM 实体合并请求的卡片 JSON 字节上限，超限自动拆批（默认 100000）",
     )
     parser.add_argument(
         "--validate", action="store_true",
