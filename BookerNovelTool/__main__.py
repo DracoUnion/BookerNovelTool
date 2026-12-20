@@ -1,6 +1,7 @@
 import argparse
 import sys
 import os
+import logging
 from . import __version__
 from . import (
     gts_fiction, novel_anls, write_novel, cross_anls, comic,
@@ -8,6 +9,31 @@ from . import (
     game,
 )
 from .metrics import tool as metrics_tool
+
+
+
+def setup_debug_logging(args):
+    """若 args.debug (--debug/-D) 开启，把所有 BookerNovelTool 子模块的 logger 调至 DEBUG 级别，
+    并在根日志器上挂一个 stderr 处理器，以便调试输出可见。"""
+    if not getattr(args, "debug", False):
+        return
+
+    import logging
+
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    if not any(isinstance(h, logging.StreamHandler) for h in root.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter("%(name)s:%(levelname)s: %(message)s"))
+        root.addHandler(handler)
+
+    prefix = "BookerNovelTool."
+    for name, logger in logging.Logger.manager.loggerDict.items():
+        if isinstance(logger, logging.Logger) and name.startswith(prefix):
+            logger.setLevel(logging.DEBUG)
+    logging.getLogger("BookerNovelTool").setLevel(logging.DEBUG)
+
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -59,6 +85,7 @@ def main():
     game.reg_subparser(subparsers)
 
     args = parser.parse_args()
+    setup_debug_logging(args)
     args.func(args)
 
 if __name__ == '__main__': main()
