@@ -197,7 +197,7 @@ class GalParseOrchestrator:
         self.concurrency = int(getattr(args, 'concurrency', 4))
         self.skip_existing = bool(getattr(args, 'skip_existing', False))
         self.no_merge = bool(getattr(args, 'no_merge', False))
-        self.merge_limit = int(getattr(args, 'merge_limit', 100_000))
+        self.merge_limit = int(getattr(args, 'merge_limit', 50_000))
         os.makedirs(self.output_dir, exist_ok=True)
 
     # ── 步骤 1：加载小说 ──────────────────────────────────
@@ -279,8 +279,9 @@ class GalParseOrchestrator:
     # 单次 LLM 合并请求的字节预算：服务端内容审查对 ≥~1M 字符输入返回 422，
     # 故把（名字去重后的）卡片拆批，使单批请求稳定低于上限。
     # 单张合并后的卡片可能因 traits/knowledge_scope/relationships 并集而膨胀，
-    # 若单张超过 cap 会单独成一批并打印警告（单张卡片无法拆分）。
-    MERGE_LIMIT_DEFAULT = 100_000
+    # 若单张超过 cap 会单独成一批并打印警告（单张卡片无法拆分，但远小于 422 阈值）。
+    # 默认 50000 平衡“单批不超 422”与“单批不过大导致 LLM 响应极慢/卡死”。
+    MERGE_LIMIT_DEFAULT = 50_000
 
     def step_merge_entities(
         self,
@@ -686,8 +687,8 @@ def reg_subparser(subparsers):
         "--no-merge", action="store_true", help="跳过 LLM 实体合并，仅本地按名字去重（调试用）"
     )
     parser.add_argument(
-        "-ml", "--merge-limit", type=int, default=100000,
-        help="单次 LLM 实体合并请求的卡片 JSON 字节上限，超限自动拆批（默认 100000）",
+        "-ml", "--merge-limit", type=int, default=50000,
+        help="单次 LLM 实体合并请求的卡片 JSON 字节上限，超限自动拆批（默认 50000）",
     )
     parser.add_argument(
         "--validate", action="store_true",
