@@ -5,7 +5,7 @@ import logging
 from . import __version__
 from . import (
     gts_fiction, novel_anls, write_novel, cross_anls, comic,
-    game,
+    game, gal,
 )
 from .metrics import tool as metrics_tool
 
@@ -80,6 +80,7 @@ def main():
     comic.reg_subparser(subparsers)
     metrics_tool.reg_subparser(subparsers)
     game.reg_subparser(subparsers)
+    gal.reg_subparser(subparsers)
 
     args = parser.parse_args()
     setup_debug_logging(args)
