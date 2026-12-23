@@ -321,12 +321,74 @@ class GalOrchestrator:
             logger.warning(f'  ⚠ 剧本校验 {len(issues)} 条（仍继续渲染）：'
                            + '；'.join(issues[:6]))
         self._save('html/script.json', json.dumps(story, ensure_ascii=False, indent=2))
-        html = render_html(story, prof.meta.title)
-        write_text(self._p('html/game.html'), html)
+        n_img = self._embed_images_in_html(prof)
         logger.info(f'  script.json {len(story["nodes"])} 节点 / '
                     f'{len(story.get("endings", []))} 结局 → html/game.html'
-                    f'（{len(html)//1024}KB 单文件）')
+                    f'（{path.getsize(self._p("html/game.html"))//1024}KB 单文件，'
+                    f'嵌图 {n_img} 张）')
         self._completed.append('html')
+
+    # ── HTML 图片嵌入（背景/立绘 → data URI）─────────────
+
+    @staticmethod
+    def _data_uri(fp: str) -> str:
+        """读图片文件为 data URI；不存在/不可读返回空串。"""
+        if not path.isfile(fp):
+            return ''
+        ext = path.splitext(fp)[1].lstrip('.').lower() or 'png'
+        mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+                'webp': 'image/webp', 'gif': 'image/gif'}.get(ext, f'image/{ext}')
+        try:
+            with open(fp, 'rb') as f:
+                raw = f.read()
+        except OSError:
+            return ''
+        import base64
+        return f'data:{mime};base64,' + base64.b64encode(raw).decode('ascii')
+
+    def _html_assets(self, prof: ProfileBundle) -> dict:
+        """收集可嵌入 HTML 的图片：bg（scene.id → uri）与 char（说话人名 → uri）。
+
+        图片来自 renpy/game/images/{bg,char}/<slug>.png（PIL 占位或 TTI 真图）；
+        角色同时按 name / aliases / id 建索引（说话人字段可能是任一写法）。
+        """
+        assets: dict = {'bg': {}, 'char': {}}
+        bg_dir = self._p('renpy/game/images/bg')
+        ch_dir = self._p('renpy/game/images/char')
+        try:
+            chs = self._load_chapters()
+        except RuntimeError:
+            chs = None
+        scenes = self._used_scenes(prof, chs) if chs else list(prof.scenes)
+        for sc in scenes:
+            uri = self._data_uri(path.join(bg_dir, self._rpy_label(sc.id) + '.png'))
+            if uri:
+                assets['bg'][sc.id] = uri
+        for c in self._all_characters(prof):
+            uri = self._data_uri(path.join(ch_dir, self._rpy_label(c.id) + '.png'))
+            if not uri:
+                continue
+            for nm in [c.name, c.id] + list(c.aliases):
+                if nm:
+                    assets['char'].setdefault(nm, uri)
+        return assets
+
+    def _embed_images_in_html(self, prof: Optional[ProfileBundle] = None) -> int:
+        """把已生成的图片（data URI）嵌入 html/game.html（基于 html/script.json）。"""
+        sp = self._p('html/script.json')
+        if not path.isfile(sp):
+            return 0
+        try:
+            story = json.loads(read_text(sp))
+        except Exception:
+            return 0
+        prof = prof or self._load('profile.json', ProfileBundle)
+        if prof is None:
+            return 0
+        assets = self._html_assets(prof)
+        html = render_html(story, prof.meta.title, assets)
+        write_text(self._p('html/game.html'), html)
+        return len(set(assets['bg'].values()) | set(assets['char'].values()))
 
     # ── 阶段 4：Ren'Py 渲染（确定性）─────────────────────
 
@@ -788,6 +850,9 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
         logger.info(f'  出图任务 {len(tasks.tasks)} 条')
         if not (self.tti_key or os.environ.get('TTI_API_KEY')):
             logger.warning('  未提供 TTI key（-ik / TTI_API_KEY），仅出任务清单，不实际出图')
+            n_img = self._embed_images_in_html(prof)
+            if n_img:
+                logger.info(f'  HTML 嵌入图片：{n_img} 张 → html/game.html')
             self._completed.append('images')
             return
         cleared = self._clear_placeholders()        # 本次 renpy 阶段新建的占位图（有标记）
@@ -805,6 +870,9 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
         if cleared:
             logger.info(f'  清除 {cleared} 张占位图（待 TTI 真图替换）')
         self._run_tti(tasks)
+        n_img = self._embed_images_in_html(prof)
+        if n_img:
+            logger.info(f'  HTML 嵌入图片：{n_img} 张 → html/game.html')
         self._completed.append('images')
 
     def _run_tti(self, tasks: ImageTaskList) -> None:
@@ -924,6 +992,12 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
                 logger.info(f'⏭ 跳过已完成：{phase}')
                 if phase not in self._completed:
                     self._completed.append(phase)
+
+        # 图片可能晚于 html 阶段生成（TTI 在 ⑤）：结束时按现存图片刷新 HTML（幂等、无 LLM）
+        if self.format != 'renpy' and path.isfile(self._p('html/script.json')):
+            n_img = self._embed_images_in_html()
+            if n_img:
+                logger.info(f'  HTML 嵌入图片：{n_img} 张 → html/game.html')
 
         nxt = PHASES[limit + 1] if limit + 1 < len(PHASES) else 'done'
         self._write_state(PHASES[min(limit, len(PHASES) - 1)], nxt)

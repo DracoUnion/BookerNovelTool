@@ -7,8 +7,10 @@
   末章非结局端点走 default 路由兜底）、成就/变量自动收集、进度百分比；
 - validate_story(story)：确定性校验（start 存在、引用闭环、结局双层、
   成就已定义），失败抛出 ValueError（编排器如实报告，不静默）；
-- render_html(story, title)：单文件 HTML（运行时支持 线性/选项/场景转场/
-  氛围特效/条件路由/flags/val/成就/多结局/自动与手动存档/章节选择/回放统计）。
+- render_html(story, title, assets)：单文件 HTML（运行时支持 线性/选项/场景转场/
+  氛围特效/条件路由/flags/val/成就/多结局/自动与手动存档/章节选择/回放统计；
+  assets 可选：{'bg': {scene_id: data_uri}, 'char': {speaker: data_uri}}，
+  有图时显示背景与说话人立绘，无图时保持纯文本外观）。
 
 script.json 与 Story-to-game 启动器规范兼容（meta/startNodeId/variables/
 achievements/nodes），可直接导入其启动器游玩。
@@ -269,10 +271,21 @@ html[data-color="light"]{--bg:#f4f1ea;--panel:#ffffff;--ink:#2a2a30;--dim:#8a8a9
 html,body{margin:0;height:100%}
 body{background:var(--bg);color:var(--ink);font-family:"Songti SC","Noto Serif CJK SC",serif;
 font-size:calc(17px*var(--fs,1));overflow:hidden}
+#bg{position:fixed;inset:0;background-size:cover;background-position:center;
+background-repeat:no-repeat;opacity:0;transition:opacity .8s ease;z-index:0}
+#bg.on{opacity:1}
+#bg::after{content:"";position:absolute;inset:0;
+background:linear-gradient(to bottom,rgba(8,10,16,.18),rgba(8,10,16,.05) 40%,rgba(8,10,16,.78))}
+#sprites{position:fixed;inset:0;pointer-events:none;display:flex;
+justify-content:center;align-items:flex-end;z-index:0}
+#sprite{height:82vh;max-width:56vw;object-fit:contain;opacity:0;
+transform:translateY(10px);transition:opacity .45s ease,transform .45s ease;
+filter:drop-shadow(0 10px 26px rgba(0,0,0,.5))}
+#sprite.on{opacity:1;transform:none}
 #stage{position:fixed;inset:0;display:flex;align-items:flex-end}
 .card{position:relative;margin:0 4vw 4vh;max-width:860px;width:100%}
 .scene{position:absolute;left:0;right:0;top:8vh;text-align:center;pointer-events:none;
-opacity:0;transition:opacity .9s}
+opacity:0;transition:opacity .9s;z-index:2}
 .scene.show{opacity:1}
 .scene .sname{font-size:1.5em;letter-spacing:.35em;color:var(--ink)}
 .scene .sdesc{color:var(--dim);margin-top:.6em;font-size:.9em}
@@ -370,8 +383,10 @@ html[data-motion="off"] *{animation:none!important;transition:none!important}
 </style>
 </head>
 <body>
+<div id="bg"></div>
 <div id="amb" class="none"></div>
 <div class="fx" id="fx"></div>
+<div id="sprites"><img id="sprite" alt=""></div>
 <div class="scene" id="sceneEl"><div class="sname"></div><div class="sdesc"></div></div>
 <div id="stage"><div class="card" id="card"></div></div>
 <div id="hud" class="hud" hidden>
@@ -392,12 +407,15 @@ html[data-motion="off"] *{animation:none!important;transition:none!important}
 </div>
 <script>
 const STORY = __STORY_JSON__;
+const ASSETS = __ASSETS_JSON__;
 (function(){
 "use strict";
 const $ = s => document.querySelector(s);
 const slug = String(STORY.meta.title||'game').toLowerCase().replace(/[^a-z0-9_]+/g,'_');
 const SKEY = 'gal_'+slug;
 const NARR = new Set(['系统','System','旁白','Narrator']);
+const BG = (ASSETS && ASSETS.bg) || {};
+const CH = (ASSETS && ASSETS.char) || {};
 const state = {
   node:null, segIdx:0, vars:{}, flags:new Set(), imp:new Map(),
   seen:0, endingsSeen:[], ach:new Set(), hist:[], checkpoints:{},
@@ -433,6 +451,7 @@ function freshVars(){
   state.flags=new Set(); state.imp=new Map();
   state.seen=0; state.endingsSeen=[]; state.ach=new Set(); state.hist=[];
   state.checkpoints={}; state.curScene=null; state.curChapter=null;
+  setSprite(null);
 }
 function val(){const n=STORY.meta.variableName||'val';
   let v=state.vars[n]??(STORY.meta.initialVariable??0);
@@ -444,12 +463,33 @@ function fx(name){const f=$('#fx');f.className='fx';
 function ambient(a){a=(a||'none');if(a==='sea')a='tide';
   $('#amb').className=a==='none'?'none':a;}
 function sceneOf(n){return (n.scene&&(typeof n.scene==='object'))?n.scene:null;}
+function setBg(sc){
+  const el=$('#bg');
+  const id=(sc&&sc.id)?String(sc.id):'';
+  const uri=(id&&BG[id])?BG[id]:'';
+  if(el.dataset.id===id)return;
+  el.dataset.id=id;
+  if(uri){el.style.backgroundImage='url("'+uri+'")';el.classList.add('on');}
+  else{el.classList.remove('on');}
+}
+function setSprite(name){
+  const el=$('#sprite');
+  if(name===null||name===undefined||name===''){
+    el.classList.remove('on'); el.dataset.name=''; return;
+  }
+  const uri=CH[name];
+  if(!uri)return;                 // 无图的说话人（次要 NPC 等）不打断当前立绘
+  if(el.dataset.name===name && el.classList.contains('on'))return;
+  el.dataset.name=name; el.src=uri; el.classList.add('on');
+}
 function showScene(sc){
   if(!sc)return;
   if(sc.id===state.curScene)return;
+  setBg(sc);
   if(sc.type==='transient'||sc.type==='passing'||sc.type==='brief'||sc.type==='minor'){
     state.curScene=sc.id;return;
   }
+  setSprite(null);                // 大场景切换收掉立绘
   const el=$('#sceneEl');
   el.querySelector('.sname').textContent=sc.name||'';
   el.querySelector('.sdesc').textContent=sc.description||'';
@@ -499,6 +539,7 @@ function renderSeg(){
   const segs=n.segments||[];
   if(state.segIdx<segs.length){
     const s=segs[state.segIdx];
+    if(s.speaker&&!NARR.has(s.speaker))setSprite(s.speaker);
     const div=document.createElement('div');
     div.className='seg'+(NARR.has(s.speaker)?' narr':'');
     if(s.speaker&&NARR.has(s.speaker)){
@@ -613,6 +654,7 @@ function unlockAch(aid){
   autoSave();
 }
 function renderEnding(n){
+  setSprite(null);
   const c=$('#card');c.innerHTML='';
   const box=document.createElement('div');box.className='ending';
   const t=document.createElement('div');t.className='et';
@@ -808,9 +850,15 @@ if(!state.node){freshVars();}
 '''
 
 
-def render_html(story: dict, title: str = '') -> str:
-    """把剧本 dict 渲染为自包含单文件 HTML（内嵌 STORY + 紧凑运行时）。"""
+def render_html(story: dict, title: str = '', assets: Optional[dict] = None) -> str:
+    """把剧本 dict 渲染为自包含单文件 HTML（内嵌 STORY + 紧凑运行时 + 可选图片）。
+
+    assets = {'bg': {scene_id: data_uri}, 'char': {speaker_name: data_uri}}；
+    缺省为空（纯文本模式），有图时运行时按 scene.id / speaker 显示背景与立绘。
+    """
     data = json.dumps(story, ensure_ascii=False).replace('</', '<\\/')
+    assets_data = json.dumps(assets or {}, ensure_ascii=False).replace('</', '<\\/')
     html = _HTML_TEMPLATE.replace('__STORY_JSON__', data)
+    html = html.replace('__ASSETS_JSON__', assets_data)
     html = html.replace('__TITLE__', (title or story.get('meta', {}).get('title', 'game')).replace('<', '&lt;'))
     return html

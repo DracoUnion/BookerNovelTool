@@ -22,6 +22,9 @@ v2026.12.23
     `{TTI_BASE_URL}/images/generations`，无 `--image-backend` 开关）：`images` 阶段清掉 PIL
     占位图后逐任务生成并覆盖为真图，失败如实标记缺失；无 key 时仅出任务清单；Ren'Py 背景
     `scene ... at fullscreen_cover` 铺满适配任意比例真图
++   HTML 版嵌入图片：`html/game.html` 内嵌 `ASSETS`（背景按 `scene.id`、立绘按说话人名的
+    data URI），运行时显示背景（渐隐切换+暗角）与说话人立绘（大场景切换/结局时收掉）；
+   `_run_html`/`_run_images`/`run` 结束时按现存图幂等刷新嵌入（无图时保持纯文本外观）
 +   新增确定性测试 `tests/test_gal.py`（LLM-free：切章/校验器/跨章接线/单文件 HTML/Ren'Py/
     可恢复/TTI 出图桩）+ `tests/_gal_js_runtime.js`（Node DOM-stub 完整游玩冒烟，有 node 时纳入 pytest）
 

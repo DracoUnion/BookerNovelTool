@@ -319,7 +319,9 @@ def test_html_single_file(tmp_path):
     assert os.path.isfile(html_p)
     html = read_text(html_p)
     assert 'const STORY = ' in html
+    assert 'const ASSETS = ' in html
     assert '__STORY_JSON__' not in html and '__TITLE__' not in html
+    assert '__ASSETS_JSON__' not in html
     assert '测试视觉小说' in html
     assert os.path.getsize(html_p) > 8000        # 含运行时
 
@@ -395,6 +397,16 @@ def test_tti_backend_generates_images(tmp_path, monkeypatch):
     # 占位图被真图替换后标记已清除
     assert not os.path.isfile(
         path.join(out, 'renpy/game/images/PLACEHOLDERS.txt'))
+    # 出图后 HTML 已把背景/立绘嵌为 data URI
+    import re
+    html = read_text(path.join(out, 'html/game.html'))
+    m = re.search(r'const ASSETS = (\{.*\});\n', html)
+    assert m, 'ASSETS 未嵌入 HTML'
+    assets = json.loads(m.group(1))
+    assert 'street' in assets['bg'] and 'home' in assets['bg']
+    assert assets['bg']['street'].startswith('data:image/png;base64,')
+    assert '李明' in assets['char']            # 说话人（角色名）→ 立绘
+    assert assets['char']['李明'].startswith('data:image/png;base64,')
 
 
 # ── 可恢复（重跑跳过）────────────────────────────────────
