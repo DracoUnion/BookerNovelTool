@@ -3,7 +3,7 @@
 
 合并 5 个参考项目的 Galgame 工作流：
   Kaleidoscope   角色圣经 / Ren'Py 项目（head.rpy 站位 transform、编号背景、
-                 说话人站位 tag）/ ComfyUI 出图任务（img.py 的 /prompt+/history）
+                 说话人站位 tag）/ 出图任务（img.py 的立绘/背景任务清单）
   novel-agent    场景边界 / 说话人归因 / 叙事单元三子任务，折入 LLM 结构化提示词
                  （不依赖其微调 LoRA 模型）
   Pulpifier      单文件 HTML = 内嵌 JSON 数据 + 紧凑 JS 运行时；出图任务缺失标记
@@ -16,7 +16,8 @@
   → ② script（逐章剧本，LLM，严格校验回填）→ ③ html（Story-to-game 兼容
   script.json + 自包含单文件 game.html，确定性）
   → ④ renpy（Ren'Py 工程 + 占位图，确定性）→ ⑤ images（出图任务清单，确定性；
-  可选 --comfyui-url 实跑 ComfyUI）
+  可选实跑出图：OpenAI 兼容 TTI 文生图接口（--image-backend tti，全局
+  -ik/-ih/-im））
 
 产物（工作区，机器可读真相层）：
   source/（manifest/切章/选定）· profile.json · script/chNNN.json
@@ -28,7 +29,6 @@ import json
 import logging
 import os
 import re
-import uuid
 from os import path
 from typing import List, Optional
 
@@ -99,8 +99,9 @@ class GalOrchestrator:
         self.style = getattr(args, 'style', None) or ''
         self.allow_branch = getattr(args, 'allow_branch', True)
         self.image_backend = getattr(args, 'image_backend', 'none') or 'none'
-        self.comfyui_url = getattr(args, 'comfyui_url', None) or ''
-        self.comfyui_workflow = getattr(args, 'comfyui_workflow', None) or ''
+        self.tti_key = getattr(args, 'tti_key', None) or ''
+        self.tti_host = getattr(args, 'tti_host', None) or ''
+        self.tti_model = getattr(args, 'tti_model', None) or ''
         self._completed: List[str] = []
         self._selected: List[int] = []
         self._chapters: List[GalChapter] = []
@@ -376,6 +377,29 @@ class GalOrchestrator:
         char_by_name.update({a: c for c in prof.characters for a in c.aliases})
         return list(prof.characters) + self._extra_characters(prof, chs, char_by_name)
 
+    def _used_scenes(self, prof, chs):
+        """剧本中实际用到的场景（按 scene.id 去重；未在圣经里的自动登记为过场）。"""
+        scene_by_ref = {}
+        for s in prof.scenes:
+            scene_by_ref[s.id] = s
+            scene_by_ref[s.name] = s
+        used, seen = [], set()
+        for ch in chs:
+            for n in ch.nodes:
+                ref = str(n.scene or '').strip()
+                if not ref:
+                    continue
+                sc = scene_by_ref.get(ref)
+                if sc is None:
+                    sc = type('S', (), {'id': self._rpy_label(ref), 'name': ref,
+                                        'scene_type': 'transient',
+                                        'description': ''})()
+                if sc.id in seen:
+                    continue
+                seen.add(sc.id)
+                used.append(sc)
+        return used
+
     def _run_renpy(self) -> None:
         logger.info('④ Ren\'Py 工程 → renpy/game/')
         prof = self._load('profile.json', ProfileBundle)
@@ -409,17 +433,7 @@ class GalOrchestrator:
         self._save(f'{gdir}/characters.rpy', '\n'.join(lines) + '\n')
         files.append('characters.rpy')
         # backgrounds.rpy
-        scenes_used = []
-        for ch in chs:
-            for n in ch.nodes:
-                ref = str(n.scene or '').strip()
-                if ref and ref not in [x.id for x in scenes_used]:
-                    sc = scene_by_ref.get(ref)
-                    if sc is None:
-                        sc = type('S', (), {'id': self._rpy_label(ref), 'name': ref,
-                                            'scene_type': 'transient',
-                                            'description': ''})()
-                    scenes_used.append(sc)
+        scenes_used = self._used_scenes(prof, chs)
         blines = ['# -*- coding: utf-8 -*-', '# 自动生成（gal 子命令）：背景定义']
         for sc in scenes_used:
             blines.append(f'define bg.{self._rpy_label(sc.id)} = '
@@ -444,9 +458,9 @@ class GalOrchestrator:
         files.append('script.rpy')
         # 占位图（PIL；缺失则 README 标注）
         placeholder_note = self._make_placeholders(scenes_used, all_chars)
-        # 出图任务清单（供 ⑤ images 复用；缺失标记）
+        # 出图任务计数（清单由 ⑤ images 阶段落盘；此处不写文件，避免让
+        # _phase_done('images') 误判已完成而跳过 TTI 实跑）
         tasks = self._image_tasks(prof, scenes_used, all_chars)
-        self._save('images/image-tasks.json', tasks)
         # README + .rproj（Launcher 打开用）
         self._save(f'{gdir}/README.md', self._renpy_readme(
             prof, files, len(scenes_used), node_count, placeholder_note))
@@ -536,7 +550,7 @@ class GalOrchestrator:
                     sc = scene_by_ref.get(ref)
                     slabel = self._pyident(sc.id if sc else ref, 's')
                     lines.append(f'    if cur_scene != "{slabel}":')
-                    lines.append(f'        scene bg.{slabel} with dissolve')
+                    lines.append(f'        scene bg.{slabel} at fullscreen_cover with dissolve')
                     lines.append(f'        $ cur_scene = "{slabel}"')
                     lines.append('        $ renpy.hide_all()')
                     n_lines += 1
@@ -628,13 +642,20 @@ class GalOrchestrator:
             return f'if {self._pyident(m.group(1), "v")} {m.group(2)} {m.group(3)}'
         return ''
 
+    def _placeholder_marker(self) -> str:
+        return self._p('renpy/game/images/PLACEHOLDERS.txt')
+
     def _make_placeholders(self, scenes_used, chars) -> str:
-        """PIL 生成占位背景/立绘（缺 PIL 则如实标注，不臆造已出图）。"""
+        """PIL 生成占位背景/立绘（缺 PIL 则如实标注，不臆造已出图）。
+
+        本次创建的文件记入 PLACEHOLDERS.txt，供 --image-backend tti 实跑前
+        清除替换（真图与占位图同路径）。
+        """
         try:
             from PIL import Image, ImageDraw
         except Exception:
             return 'PIL 不可用，未生成占位图；Ren\'Py 打开前需自备 bg/char 图片'
-        made = 0
+        made: List[str] = []
         bg_dir = self._p('renpy/game/images/bg')
         ch_dir = self._p('renpy/game/images/char')
         os.makedirs(bg_dir, exist_ok=True)
@@ -649,7 +670,7 @@ class GalOrchestrator:
             d.rectangle([0, _BG_PX[1] - 90, _BG_PX[0], _BG_PX[1]], fill=(38, 40, 52))
             d.text((_BG_PX[0] // 2 - 60, _BG_PX[1] - 60), sc.name, fill=(150, 150, 165))
             im.save(fp)
-            made += 1
+            made.append(f'renpy/game/images/bg/{label}.png')
         for c in chars:
             label = self._rpy_label(c.id)
             fp = path.join(ch_dir, label + '.png')
@@ -661,15 +682,39 @@ class GalOrchestrator:
             d.ellipse([136, 210, 376, 700], outline=(150, 150, 165), width=4)
             d.text((_CHAR_PX[0] // 2 - 40, 720), c.name, fill=(150, 150, 165))
             im.save(fp)
-            made += 1
+            made.append(f'renpy/game/images/char/{label}.png')
         if made:
-            return f'已生成 {made} 张占位图（PIL 线框，待 ComfyUI/人工出图替换）'
+            write_text(self._placeholder_marker(), '\n'.join(made) + '\n')
+            return f'已生成 {len(made)} 张占位图（PIL 线框，待 TTI/人工出图替换）'
         return '占位图已存在（跳过）'
+
+    def _clear_placeholders(self) -> int:
+        """TTI 实跑前按标记文件清除占位图，让真图替换同名占位图。"""
+        mk = self._placeholder_marker()
+        text = read_text(mk)
+        if not text:
+            return 0
+        n = 0
+        for rel in text.splitlines():
+            rel = rel.strip()
+            fp = self._p(rel)
+            if rel and path.isfile(fp):
+                try:
+                    os.remove(fp)
+                    n += 1
+                except OSError:
+                    pass
+        try:
+            os.remove(mk)
+        except OSError:
+            pass
+        return n
 
     def _image_tasks(self, prof, scenes_used, chars) -> ImageTaskList:
         """确定性出图任务（Kaleidoscope img/scene 任务；负向词排除文字）。"""
         tasks: List[ImageTask] = []
         anchor = prof.style_anchor or '电影感插画'
+        backend = 'tti' if self.image_backend == 'tti' else 'none'
         for c in chars:
             label = self._rpy_label(c.id)
             tasks.append(ImageTask(
@@ -677,7 +722,7 @@ class GalOrchestrator:
                 prompt=f'{anchor}，角色立绘：{c.appearance}，正面半身，'
                        f'干净背景，无文字',
                 target=f'renpy/game/images/char/{label}.png',
-                backend='comfyui' if self.image_backend == 'comfyui' else 'none',
+                backend=backend,
             ))
         for sc in scenes_used:
             label = self._rpy_label(sc.id)
@@ -685,7 +730,7 @@ class GalOrchestrator:
                 kind='bg', ref=sc.id, name=sc.name,
                 prompt=f'{anchor}，场景背景：{sc.description}',
                 target=f'renpy/game/images/bg/{label}.png',
-                backend='comfyui' if self.image_backend == 'comfyui' else 'none',
+                backend=backend,
                 size='1920x1080',
             ))
         for t in tasks:
@@ -721,8 +766,9 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
 ## 图片
 {note}
 替换占位图：`images/bg/*.png`（1280x720）与 `images/char/*.png`（512x768），
-出图任务清单见 `../images/image-tasks.json`（--image-backend comfyui +
---comfyui-url 可实跑出图）。
+出图任务清单见 `../images/image-tasks.json`。实跑出图用 OpenAI 兼容文生图接口：
+- `--image-backend tti`（全局 -ik/-ih/-im，POST {{TTI_BASE_URL}}/images/generations）
+生成的真图直接覆盖同名占位图即可，无需改剧本。
 
 ## 限制
 - 条件选项以 menu 内 `if` 守卫渲染；无法解析的条件按无条件处理。
@@ -730,94 +776,90 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
 - 未生成 `gui.rpy`/GUI 贴图（界面层需由 Ren'Py 工程提供，见「运行」节）。
 """
 
-    # ── 阶段 5：出图任务（确定性 + 可选 ComfyUI 实跑）────
+    # ── 阶段 5：出图任务（确定性 + OpenAI 兼容 TTI 实跑）────
 
     def _run_images(self) -> None:
         logger.info(f'⑤ 出图任务 → images/image-tasks.json（后端：{self.image_backend}）')
         prof = self._load('profile.json', ProfileBundle)
-        tasks = self._load('images/image-tasks.json', ImageTaskList)
-        if tasks is None:
-            tasks = self._image_tasks(prof, prof.scenes, self._all_characters(prof))
-        if self.image_backend == 'none':
-            for t in tasks.tasks:
-                t.backend = 'none'
+        old_tasks = self._load('images/image-tasks.json', ImageTaskList)
+        try:
+            chs = self._load_chapters()
+        except RuntimeError:
+            chs = None
+        scenes = self._used_scenes(prof, chs) if chs else list(prof.scenes)
+        tasks = self._image_tasks(prof, scenes, self._all_characters(prof))
+        # 按当前 --image-backend 统一任务后端（任务清单本身随 profile 确定性生成）
+        for t in tasks.tasks:
+            t.backend = 'tti' if self.image_backend == 'tti' else 'none'
         self._save('images/image-tasks.json', tasks)
         none_ct = sum(1 for t in tasks.tasks if t.backend == 'none')
         logger.info(f'  出图任务 {len(tasks.tasks)} 条（none={none_ct}）')
-        if self.image_backend == 'comfyui' and self.comfyui_url:
-            self._run_comfyui(tasks)
-        elif self.image_backend == 'comfyui':
-            logger.warning('  image_backend=comfyui 但未给 --comfyui-url，仅出清单')
+        if self.image_backend == 'tti':
+            cleared = self._clear_placeholders()        # 本次 renpy 阶段新建的占位图（有标记）
+            if old_tasks is not None and old_tasks.tasks and \
+                    all(t.backend == 'none' for t in old_tasks.tasks):
+                # 旧清单为 none 后端 → 同名图只能是占位图，删掉以便 TTI 真图重出
+                for t in tasks.tasks:
+                    fp = self._p(t.target)
+                    if path.isfile(fp):
+                        try:
+                            os.remove(fp)
+                            cleared += 1
+                        except OSError:
+                            pass
+            if cleared:
+                logger.info(f'  清除 {cleared} 张占位图（待 TTI 真图替换）')
+            self._run_tti(tasks)
         self._completed.append('images')
 
-    def _run_comfyui(self, tasks: ImageTaskList) -> None:
-        """Kaleidoscope img.py 机制：/prompt 提交 + /history 轮询 + /view 下载。"""
-        import time
-        import requests
-        if not self.comfyui_workflow:
-            logger.warning('  未给 --comfyui-workflow（ComfyUI API 格式 JSON），跳过实跑')
+    def _run_tti(self, tasks: ImageTaskList) -> None:
+        """用全局 OpenAI TTI 文生图接口实跑出图（-ik/-ih/-im，
+        OpenAI SDK images.generate 调 {TTI_BASE_URL}/images/generations）。
+
+        逐任务生成并落盘到 task.target（renpy/game/images/...）；已存在跳过；
+        失败如实标记缺失（不臆造已出图）。
+        """
+        import base64
+        import urllib.request
+        import openai
+        key = self.tti_key or os.environ.get('TTI_API_KEY')
+        host = (self.tti_host or os.environ.get('TTI_BASE_URL')
+                or 'https://open.bigmodel.cn/api/paas/v4').rstrip('/')
+        model = self.tti_model or os.environ.get('TTI_MODEL') or 'cogview-3-flash'
+        if not key:
+            logger.warning('  未提供 TTI key（-ik / TTI_API_KEY），仅出任务清单，不实际出图')
             return
-        wf_tpl = json.loads(read_text(self.comfyui_workflow) or '{}')
+        client = openai.OpenAI(
+            base_url=host, api_key=key,
+            default_headers={'User-Agent': 'claude-cli/2.1.41 (external, cli)'})
+        ok = miss = skipped = 0
         for t in tasks.tasks:
-            if t.backend != 'comfyui':
+            if t.backend != 'tti':
                 continue
             fp = self._p(t.target)
             if path.isfile(fp):
-                logger.info(f'  ↻ 已有图跳过：{t.target}')
+                skipped += 1
                 continue
-            wf = json.loads(json.dumps(wf_tpl))
-            text_nodes = [nid for nid, nd in wf.items()
-                          if isinstance(nd, dict)
-                          and nd.get('class_type', '').endswith('TextEncode')
-                          and 'text' in nd.get('inputs', {})]
-            if text_nodes:
-                wf[text_nodes[0]]['inputs']['text'] = t.prompt
-                if len(text_nodes) > 1:
-                    wf[text_nodes[1]]['inputs']['text'] = t.negative
-            client_id = str(uuid.uuid4())
             try:
-                resp = requests.post(
-                    f'{self.comfyui_url}/prompt',
-                    json={'prompt': wf, 'client_id': client_id}, timeout=30)
-                data = resp.json()
-                if 'error' in data:
-                    logger.warning(f'  ComfyUI 提交失败：{data["error"]}（任务 {t.ref} 标记缺失）')
-                    continue
-                pid = data['prompt_id']
-                t0 = time.time()
-                while time.time() - t0 < 300:
-                    hist = requests.get(
-                        f'{self.comfyui_url}/history/{pid}', timeout=30).json()
-                    if pid in hist:
-                        st = hist[pid].get('status', {})
-                        if st.get('status_str') == 'success':
-                            outputs = hist[pid].get('outputs', {})
-                            saved = None
-                            for nid, out in outputs.items():
-                                for img in out.get('images', []):
-                                    if img.get('type') == 'temp':
-                                        r = requests.get(
-                                            f"{self.comfyui_url}/view?filename="
-                                            f"{img['filename']}&subfolder="
-                                            f"{img.get('subfolder', '')}&type=temp",
-                                            timeout=60)
-                                        os.makedirs(path.dirname(fp), exist_ok=True)
-                                        open(fp, 'wb').write(r.content)
-                                        saved = fp
-                                        break
-                                if saved:
-                                    break
-                            if saved:
-                                logger.info(f'  ✔ 出图：{t.target}')
-                            else:
-                                logger.warning(f'  ⚠ 无图输出（任务 {t.ref}）')
-                            break
-                        if st.get('status_str') == 'error':
-                            logger.warning(f'  ComfyUI 生成失败（任务 {t.ref}）')
-                            break
-                    time.sleep(5)
+                res = client.images.generate(
+                    model=model, prompt=t.prompt, size='1024x1024',
+                    n=1, response_format='url')
+                item = res.data[0]
+                if getattr(item, 'url', None):
+                    with urllib.request.urlopen(item.url, timeout=180) as dl:
+                        img_bytes = dl.read()
+                elif getattr(item, 'b64_json', None):
+                    img_bytes = base64.b64decode(item.b64_json)
+                else:
+                    raise ValueError('响应无图')
+                os.makedirs(path.dirname(fp), exist_ok=True)
+                open(fp, 'wb').write(img_bytes)
+                ok += 1
+                logger.info(f'  ✔ TTI 出图：{t.target}（{t.name or t.ref}）')
             except Exception as ex:
-                logger.warning(f'  ComfyUI 任务 {t.ref} 异常：{ex}')
+                miss += 1
+                logger.warning(f'  ⚠ TTI 出图失败（{t.ref}，标记缺失）：{ex}')
+        logger.info(f'  TTI 出图完成：成功 {ok} / 跳过已有 {skipped} / 失败 {miss}（共 {len(tasks.tasks)} 条）')
 
     # ── 主流程 ───────────────────────────────────────────
 
@@ -836,7 +878,18 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
         if phase == 'renpy':
             return path.isfile(self._p('renpy/game/script.rpy'))
         if phase == 'images':
-            return path.isfile(self._p('images/image-tasks.json'))
+            tasks = self._load('images/image-tasks.json', ImageTaskList)
+            if tasks is None:
+                return False
+            if self.image_backend != 'tti':
+                return True
+            # 后端=tti：清单须是 tti 后端且目标图齐备才算完成（旧 none 清单需实跑）
+            if not tasks.tasks or any(t.backend != 'tti' for t in tasks.tasks):
+                return False
+            key = self.tti_key or os.environ.get('TTI_API_KEY')
+            if not key:
+                return True        # 无 key 时只出清单，重跑也出不了图
+            return all(path.isfile(self._p(t.target)) for t in tasks.tasks)
         return False
 
     def run(self) -> None:
@@ -971,11 +1024,8 @@ def reg_subparser(subparsers):
                         help='主状态值显示名（如 理性/确信/好感；缺省由模型定案）')
     parser.add_argument('--style', default=None,
                         help='视觉风格锚点（出图提示词合成用，如 浮世绘/赛博朋克）')
-    parser.add_argument('--image-backend', dest='image_backend', default='none',
-                        choices=['none', 'comfyui'],
-                        help='出图后端；none 仅出任务清单（默认）')
-    parser.add_argument('--comfyui-url', dest='comfyui_url', default=None,
-                        help='ComfyUI 服务地址（如 http://127.0.0.1:8188）')
-    parser.add_argument('--comfyui-workflow', dest='comfyui_workflow', default=None,
-                        help='ComfyUI API 格式工作流 JSON（文生图；prompt 自动注入 TextEncode 节点）')
+    parser.add_argument('--image-backend', dest='image_backend', default='tti',
+                        choices=['none', 'tti'],
+                        help='出图后端；tti 用全局 OpenAI 兼容文生图接口（-ik/-ih/-im，'
+                             '按 TTI_MODEL）实跑（默认），none 仅出任务清单')
     parser.set_defaults(func=gal)

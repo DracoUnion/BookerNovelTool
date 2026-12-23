@@ -6,7 +6,7 @@ v2026.12.23
     ① 自包含单文件 HTML 视觉小说（`html/game.html`，内嵌 Story-to-game 兼容剧本 JSON +
     紧凑运行时：线性/选项分支/场景转场/氛围特效/条件路由/flags/val/成就/多结局/自动与手动
     存档/章节选择）与 ② Ren'Py 工程（`renpy/game/*.rpy` + 占位图 + `.rproj`）与 ③ 出图任务清单
-    （`images/image-tasks.json`，可选 `--comfyui-url` 实跑）。合并 Kaleidoscope /
+    （`images/image-tasks.json`，默认 `--image-backend tti` 用全局 OpenAI TTI 接口实跑）。合并 Kaleidoscope /
     novel-agent / Pulpifier / Story-to-game / LingChat 五个参考项目的工作流
 +   六阶段固定管线（LLM 只产可解析声明层，渲染/接线/出图全部确定性）：
     ⓪ `ingest`（确定性切章 + `--chapters` 选章 + 全书摘要）→ ① `profile`（全局角色/场景圣经 +
@@ -17,9 +17,12 @@ v2026.12.23
 +   Ren'Py 产物：逐节点 `label` + `menu`（`if` 守卫条件选项）+ `cur_scene` 去重转场 +
     Kaleidoscope `head.rpy` 站位 transform + PIL 占位图 + 次要 NPC 自动登记为角色
 +   新增 CLI：`--chapters`（选章规格如 `2-5,7`）、`--format html|renpy|both`、`--up-to`、
-    `--val-name`、`--style`、`--image-backend`、`--comfyui-url/--comfyui-workflow`
+    `--val-name`、`--style`、`--image-backend none|tti`（默认 tti）
++   出图仅用 OpenAI TTI 文生图接口（全局 `-ik/-ih/-im`，OpenAI SDK `images.generate` 调
+    `{TTI_BASE_URL}/images/generations`）：`images` 阶段清掉 PIL 占位图后逐任务生成并覆盖为真图，
+    失败如实标记缺失；Ren'Py 背景 `scene ... at fullscreen_cover` 铺满适配任意比例真图
 +   新增确定性测试 `tests/test_gal.py`（LLM-free：切章/校验器/跨章接线/单文件 HTML/Ren'Py/
-    可恢复）+ `tests/_gal_js_runtime.js`（Node DOM-stub 完整游玩冒烟，有 node 时纳入 pytest）
+    可恢复/TTI 出图桩）+ `tests/_gal_js_runtime.js`（Node DOM-stub 完整游玩冒烟，有 node 时纳入 pytest）
 
 v2026.12.12
 

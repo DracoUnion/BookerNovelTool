@@ -41,7 +41,7 @@ def make_args(novel, output, **over):
         novel=novel, output=output, title=None, chapters=None,
         format='both', up_to='images', force=False,
         val_name=None, style=None, allow_branch=True,
-        image_backend='none', comfyui_url=None, comfyui_workflow=None,
+        image_backend='none', tti_key=None, tti_host=None, tti_model=None,
     )
     d.update(over)
     return SimpleNamespace(**d)
@@ -345,6 +345,49 @@ def test_placeholder_images(tmp_path):
     gd = path.join(out, 'renpy/game/images')
     assert os.path.isfile(path.join(gd, 'bg', 'street.png'))
     assert os.path.isfile(path.join(gd, 'char', 'li_ming.png'))
+
+
+def test_tti_backend_generates_images(tmp_path, monkeypatch):
+    """--image-backend tti：清占位图 → openai images.generate → 落盘真图。"""
+    import base64
+    import openai
+
+    fake_png = b'\x89PNG\r\n\x1a\n' + b'tti-image-data'
+    calls = []
+
+    class FakeImage:
+        url = None
+        b64_json = base64.b64encode(fake_png).decode()
+
+    class FakeResp:
+        data = [FakeImage()]
+
+    class FakeImages:
+        def generate(self, **kw):
+            calls.append(kw)
+            return FakeResp()
+
+    class FakeClient:
+        def __init__(self, **kw):
+            self.kw = kw
+            self.images = FakeImages()
+
+    monkeypatch.setattr(openai, 'OpenAI', FakeClient)
+    tmp = str(tmp_path)
+    o, novel, out = run_pipeline(
+        tmp, 2, image_backend='tti', tti_key='test-key',
+        tti_host='http://tti.local/v1', tti_model='m')
+    tasks = json.loads(read_text(path.join(out, 'images/image-tasks.json')))
+    assert tasks['tasks'] and all(t['backend'] == 'tti' for t in tasks['tasks'])
+    for t in tasks['tasks']:
+        fp = path.join(out, t['target'])
+        assert os.path.isfile(fp)
+        assert open(fp, 'rb').read() == fake_png
+    assert len(calls) == len(tasks['tasks'])
+    assert all(c['model'] == 'm' and c['prompt'] for c in calls)
+    # 占位图被真图替换后标记已清除
+    assert not os.path.isfile(
+        path.join(out, 'renpy/game/images/PLACEHOLDERS.txt'))
 
 
 # ── 可恢复（重跑跳过）────────────────────────────────────

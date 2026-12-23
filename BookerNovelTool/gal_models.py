@@ -10,7 +10,7 @@ Story-to-game / LingChat）：
   「内嵌 JSON + 紧凑运行时」的自包含单文件（Pulpifier 模式），script.json
   同时兼容 Story-to-game 启动器；
 - Ren'Py 产物参考 Kaleidoscope：head.rpy 全屏/站位 transform、编号背景
-  bg.<i>、说话人站位自动 tag、角色 Character 定义、出图任务清单（ComfyUI）；
+  bg.<i>、说话人站位自动 tag、角色 Character 定义、出图任务清单（TTI）；
 - 每章 = 场景组，分支各自成章（LingChat 原则），互动节奏 1-5 句一选项
   （Story-to-game 写作规范）。
 
@@ -213,14 +213,14 @@ class RenpyReport(BaseModel):
 
 
 class ImageTask(BaseModel):
-    """一条立绘/背景出图任务（默认 backend=none 仅清单；comfyui 时按 --comfyui-url 实跑）。"""
+    """一条立绘/背景出图任务（backend=tti 时用全局 OpenAI TTI 接口实跑；none 仅清单）。"""
 
     kind: Literal["char", "bg"] = Field(..., description="立绘 char / 背景 bg")
     ref: str = Field(..., description="素材引用 id（角色 id 或场景 id）")
     name: str = Field(default="", description="显示名")
     prompt: str = Field(..., description="画面提示词（不含台词/文字）")
     negative: str = Field(default="文字、对白、水印、logo", description="负向提示词（排除文字）")
-    backend: Literal["comfyui", "none"] = Field(default="none", description="出图后端")
+    backend: Literal["tti", "none"] = Field(default="none", description="出图后端")
     size: str = Field(default="1024x1024", description="出图尺寸（背景建议 1920x1080）")
     target: str = Field(default="", description="落盘相对路径（renpy/game/images/...）")
 
