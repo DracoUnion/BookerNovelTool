@@ -15,9 +15,8 @@
   ⓪ ingest（切章+选章，确定性）→ ① profile（全局角色/场景/元信息圣经，LLM）
   → ② script（逐章剧本，LLM，严格校验回填）→ ③ html（Story-to-game 兼容
   script.json + 自包含单文件 game.html，确定性）
-  → ④ renpy（Ren'Py 工程 + 占位图，确定性）→ ⑤ images（出图任务清单，确定性；
-  可选实跑出图：OpenAI 兼容 TTI 文生图接口（--image-backend tti，全局
-  -ik/-ih/-im））
+  → ④ renpy（Ren'Py 工程 + 占位图，确定性）→ ⑤ images（出图任务清单 +
+  OpenAI 兼容 TTI 文生图接口实跑，全局 -ik/-ih/-im）
 
 产物（工作区，机器可读真相层）：
   source/（manifest/切章/选定）· profile.json · script/chNNN.json
@@ -98,7 +97,6 @@ class GalOrchestrator:
         self.val_name = getattr(args, 'val_name', None) or ''
         self.style = getattr(args, 'style', None) or ''
         self.allow_branch = getattr(args, 'allow_branch', True)
-        self.image_backend = getattr(args, 'image_backend', 'none') or 'none'
         self.tti_key = getattr(args, 'tti_key', None) or ''
         self.tti_host = getattr(args, 'tti_host', None) or ''
         self.tti_model = getattr(args, 'tti_model', None) or ''
@@ -648,7 +646,7 @@ class GalOrchestrator:
     def _make_placeholders(self, scenes_used, chars) -> str:
         """PIL 生成占位背景/立绘（缺 PIL 则如实标注，不臆造已出图）。
 
-        本次创建的文件记入 PLACEHOLDERS.txt，供 --image-backend tti 实跑前
+        本次创建的文件记入 PLACEHOLDERS.txt，供 TTI 出图前
         清除替换（真图与占位图同路径）。
         """
         try:
@@ -714,7 +712,6 @@ class GalOrchestrator:
         """确定性出图任务（Kaleidoscope img/scene 任务；负向词排除文字）。"""
         tasks: List[ImageTask] = []
         anchor = prof.style_anchor or '电影感插画'
-        backend = 'tti' if self.image_backend == 'tti' else 'none'
         for c in chars:
             label = self._rpy_label(c.id)
             tasks.append(ImageTask(
@@ -722,7 +719,7 @@ class GalOrchestrator:
                 prompt=f'{anchor}，角色立绘：{c.appearance}，正面半身，'
                        f'干净背景，无文字',
                 target=f'renpy/game/images/char/{label}.png',
-                backend=backend,
+                backend='tti',
             ))
         for sc in scenes_used:
             label = self._rpy_label(sc.id)
@@ -730,7 +727,7 @@ class GalOrchestrator:
                 kind='bg', ref=sc.id, name=sc.name,
                 prompt=f'{anchor}，场景背景：{sc.description}',
                 target=f'renpy/game/images/bg/{label}.png',
-                backend=backend,
+                backend='tti',
                 size='1920x1080',
             ))
         for t in tasks:
@@ -765,10 +762,9 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
 
 ## 图片
 {note}
-替换占位图：`images/bg/*.png`（1280x720）与 `images/char/*.png`（512x768），
-出图任务清单见 `../images/image-tasks.json`。实跑出图用 OpenAI 兼容文生图接口：
-- `--image-backend tti`（全局 -ik/-ih/-im，POST {{TTI_BASE_URL}}/images/generations）
-生成的真图直接覆盖同名占位图即可，无需改剧本。
+出图任务清单见 `../images/image-tasks.json`；images 阶段用 OpenAI 兼容 TTI 文生图接口
+（全局 -ik/-ih/-im，POST {{TTI_BASE_URL}}/images/generations）自动出图并替换占位图。
+替换占位图：`images/bg/*.png`（1280x720）与 `images/char/*.png`（512x768）。
 
 ## 限制
 - 条件选项以 menu 内 `if` 守卫渲染；无法解析的条件按无条件处理。
@@ -779,7 +775,7 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
     # ── 阶段 5：出图任务（确定性 + OpenAI 兼容 TTI 实跑）────
 
     def _run_images(self) -> None:
-        logger.info(f'⑤ 出图任务 → images/image-tasks.json（后端：{self.image_backend}）')
+        logger.info('⑤ 出图任务 → images/image-tasks.json（TTI 出图）')
         prof = self._load('profile.json', ProfileBundle)
         old_tasks = self._load('images/image-tasks.json', ImageTaskList)
         try:
@@ -788,28 +784,27 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
             chs = None
         scenes = self._used_scenes(prof, chs) if chs else list(prof.scenes)
         tasks = self._image_tasks(prof, scenes, self._all_characters(prof))
-        # 按当前 --image-backend 统一任务后端（任务清单本身随 profile 确定性生成）
-        for t in tasks.tasks:
-            t.backend = 'tti' if self.image_backend == 'tti' else 'none'
         self._save('images/image-tasks.json', tasks)
-        none_ct = sum(1 for t in tasks.tasks if t.backend == 'none')
-        logger.info(f'  出图任务 {len(tasks.tasks)} 条（none={none_ct}）')
-        if self.image_backend == 'tti':
-            cleared = self._clear_placeholders()        # 本次 renpy 阶段新建的占位图（有标记）
-            if old_tasks is not None and old_tasks.tasks and \
-                    all(t.backend == 'none' for t in old_tasks.tasks):
-                # 旧清单为 none 后端 → 同名图只能是占位图，删掉以便 TTI 真图重出
-                for t in tasks.tasks:
-                    fp = self._p(t.target)
-                    if path.isfile(fp):
-                        try:
-                            os.remove(fp)
-                            cleared += 1
-                        except OSError:
-                            pass
-            if cleared:
-                logger.info(f'  清除 {cleared} 张占位图（待 TTI 真图替换）')
-            self._run_tti(tasks)
+        logger.info(f'  出图任务 {len(tasks.tasks)} 条')
+        if not (self.tti_key or os.environ.get('TTI_API_KEY')):
+            logger.warning('  未提供 TTI key（-ik / TTI_API_KEY），仅出任务清单，不实际出图')
+            self._completed.append('images')
+            return
+        cleared = self._clear_placeholders()        # 本次 renpy 阶段新建的占位图（有标记）
+        if old_tasks is not None and old_tasks.tasks and \
+                all(t.backend == 'none' for t in old_tasks.tasks):
+            # 旧清单为 none 后端（旧版仅占位图）→ 同名图只能是占位图，删掉以便 TTI 真图重出
+            for t in tasks.tasks:
+                fp = self._p(t.target)
+                if path.isfile(fp):
+                    try:
+                        os.remove(fp)
+                        cleared += 1
+                    except OSError:
+                        pass
+        if cleared:
+            logger.info(f'  清除 {cleared} 张占位图（待 TTI 真图替换）')
+        self._run_tti(tasks)
         self._completed.append('images')
 
     def _run_tti(self, tasks: ImageTaskList) -> None:
@@ -834,8 +829,6 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
             default_headers={'User-Agent': 'claude-cli/2.1.41 (external, cli)'})
         ok = miss = skipped = 0
         for t in tasks.tasks:
-            if t.backend != 'tti':
-                continue
             fp = self._p(t.target)
             if path.isfile(fp):
                 skipped += 1
@@ -881,9 +874,7 @@ transform + 占位图 + `.rproj`，但**不生成 `gui.rpy` 与默认 GUI 贴图
             tasks = self._load('images/image-tasks.json', ImageTaskList)
             if tasks is None:
                 return False
-            if self.image_backend != 'tti':
-                return True
-            # 后端=tti：清单须是 tti 后端且目标图齐备才算完成（旧 none 清单需实跑）
+            # 一律 TTI：清单须是 tti 后端（旧 none 清单需实跑）且目标图齐备
             if not tasks.tasks or any(t.backend != 'tti' for t in tasks.tasks):
                 return False
             key = self.tti_key or os.environ.get('TTI_API_KEY')
@@ -1024,8 +1015,4 @@ def reg_subparser(subparsers):
                         help='主状态值显示名（如 理性/确信/好感；缺省由模型定案）')
     parser.add_argument('--style', default=None,
                         help='视觉风格锚点（出图提示词合成用，如 浮世绘/赛博朋克）')
-    parser.add_argument('--image-backend', dest='image_backend', default='tti',
-                        choices=['none', 'tti'],
-                        help='出图后端；tti 用全局 OpenAI 兼容文生图接口（-ik/-ih/-im，'
-                             '按 TTI_MODEL）实跑（默认），none 仅出任务清单')
     parser.set_defaults(func=gal)

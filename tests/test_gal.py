@@ -41,10 +41,16 @@ def make_args(novel, output, **over):
         novel=novel, output=output, title=None, chapters=None,
         format='both', up_to='images', force=False,
         val_name=None, style=None, allow_branch=True,
-        image_backend='none', tti_key=None, tti_host=None, tti_model=None,
+        tti_key=None, tti_host=None, tti_model=None,
     )
     d.update(over)
     return SimpleNamespace(**d)
+
+
+@pytest.fixture(autouse=True)
+def _no_env_tti_key(monkeypatch):
+    """避免单测意外沿用宿主环境 TTI_API_KEY 真调远端出图接口。"""
+    monkeypatch.delenv('TTI_API_KEY', raising=False)
 
 
 def make_orch(novel, output, **over):
@@ -334,8 +340,9 @@ def test_renpy_project(tmp_path):
     head = read_text(path.join(gd, 'head.rpy'))
     assert 'char_center' in head and 'default val = 50' in head
     tasks = json.loads(read_text(path.join(out, 'images/image-tasks.json')))
-    kinds = {(t['kind'], t['backend']) for t in tasks['tasks']}
-    assert ('char', 'none') in kinds and ('bg', 'none') in kinds
+    kinds = {t['kind'] for t in tasks['tasks']}
+    assert 'char' in kinds and 'bg' in kinds
+    assert all(t['backend'] == 'tti' for t in tasks['tasks'])
     assert os.path.isfile(path.join(gd, 'README.md'))
 
 
@@ -348,7 +355,7 @@ def test_placeholder_images(tmp_path):
 
 
 def test_tti_backend_generates_images(tmp_path, monkeypatch):
-    """--image-backend tti：清占位图 → openai images.generate → 落盘真图。"""
+    """images 阶段一律走 TTI：清占位图 → openai images.generate → 落盘真图。"""
     import base64
     import openai
 
@@ -375,7 +382,7 @@ def test_tti_backend_generates_images(tmp_path, monkeypatch):
     monkeypatch.setattr(openai, 'OpenAI', FakeClient)
     tmp = str(tmp_path)
     o, novel, out = run_pipeline(
-        tmp, 2, image_backend='tti', tti_key='test-key',
+        tmp, 2, tti_key='test-key',
         tti_host='http://tti.local/v1', tti_model='m')
     tasks = json.loads(read_text(path.join(out, 'images/image-tasks.json')))
     assert tasks['tasks'] and all(t['backend'] == 'tti' for t in tasks['tasks'])
