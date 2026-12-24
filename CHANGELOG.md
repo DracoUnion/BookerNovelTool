@@ -18,6 +18,8 @@ v2026.12.23
     Kaleidoscope `head.rpy` 站位 transform + PIL 占位图 + 次要 NPC 自动登记为角色
 +   新增 CLI：`--chapters`（选章规格如 `2-5,7`）、`--format html|renpy|both`、`--up-to`、
     `--val-name`、`--style`
++   新增 CLI `--max-fix`（LLM 输出校验失败后的最大回填修复次数，默认 3）：`profile`/`script`
+    两个 LLM 阶段的回填环均由此控制，顽固章节/圣经可提高以多给修复机会
 +   出图一律用 OpenAI TTI 文生图接口（全局 `-ik/-ih/-im`，OpenAI SDK `images.generate` 调
     `{TTI_BASE_URL}/images/generations`，无 `--image-backend` 开关）：`images` 阶段清掉 PIL
     占位图后逐任务生成并覆盖为真图，失败如实标记缺失；无 key 时仅出任务清单；Ren'Py 背景

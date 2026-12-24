@@ -97,6 +97,7 @@ class GalOrchestrator:
         self.val_name = getattr(args, 'val_name', None) or ''
         self.style = getattr(args, 'style', None) or ''
         self.allow_branch = getattr(args, 'allow_branch', True)
+        self.max_fix = getattr(args, 'max_fix', 3)
         self.tti_key = getattr(args, 'tti_key', None) or ''
         self.tti_host = getattr(args, 'tti_host', None) or ''
         self.tti_model = getattr(args, 'tti_model', None) or ''
@@ -260,7 +261,7 @@ class GalOrchestrator:
         chapters_text = '\n\n'.join(sel_texts)[:16000]
         prof = self.agent.profile(
             self.novel_title, digest, chapters_text, self.val_name, self.style,
-            len(self._selected),
+            len(self._selected), max_fix=self.max_fix,
         )
         self._save('profile.json', prof)
         logger.info(f'  游戏「{prof.meta.title}」：角色 {len(prof.characters)}，'
@@ -291,7 +292,7 @@ class GalOrchestrator:
                 ch_text = ch_text[:CH_TEXT_CAP] + '\n（……本章原文截断，按前文续写收尾）'
             ch = self.agent.script(
                 prof, ep, ch_text, prev_tail, len(self._selected), self.allow_branch,
-                input_fingerprint=self._novel_fp(),
+                input_fingerprint=self._novel_fp(), max_fix=self.max_fix,
             )
             self._save(rel, ch)
             self._chapters.append(ch)
@@ -1089,4 +1090,7 @@ def reg_subparser(subparsers):
                         help='主状态值显示名（如 理性/确信/好感；缺省由模型定案）')
     parser.add_argument('--style', default=None,
                         help='视觉风格锚点（出图提示词合成用，如 浮世绘/赛博朋克）')
+    parser.add_argument('--max-fix', dest='max_fix', type=int, default=3,
+                        help='LLM 输出校验失败后的最大回填修复次数（默认 3；'
+                             '提高可给顽固章节/圣经更多修复机会，成本随之上升）')
     parser.set_defaults(func=gal)
