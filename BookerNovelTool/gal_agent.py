@@ -71,16 +71,21 @@ class GalAgent:
 
     def _call_phase(
         self, pmt: str, model: Type[BaseModel], key: str,
-        input_fingerprint: str = '', **ctx
+        input_fingerprint: str = '', use_cache: bool = True, **ctx
     ) -> BaseModel:
-        """渲染阶段提示词，发起带 YAML 文件缓存（含输入指纹 hash 锁）的调用。"""
+        """渲染阶段提示词，发起带 YAML 文件缓存（含输入指纹 hash 锁）的调用。
+
+        use_cache=False 时跳过缓存读取，直接重调 LLM（用于校验回填
+        轮次，避免反复读回已知未通过校验的旧缓存导致日志刷屏/卡住）。
+        """
         ctx['input_fingerprint'] = input_fingerprint
         ctx = self._str_ctx(ctx)
         cache_fname = path.join(self.asset_dir, key + '_' + gen_objs_md5(ctx) + '.yaml')
-        cached = read_yaml_model(cache_fname, model)
-        if cached is not None:
-            logger.info(f'  ↻ 命中缓存：{path.basename(cache_fname)}')
-            return cached
+        if use_cache:
+            cached = read_yaml_model(cache_fname, model)
+            if cached is not None:
+                logger.info(f'  ↻ 命中缓存：{path.basename(cache_fname)}')
+                return cached
         ques = render_prompt(pmt, **ctx)
         res = self.llm.ask_chatgpt_retry(
             ques, self.model, self.args,
@@ -134,7 +139,7 @@ class GalAgent:
     ) -> ProfileBundle:
         repair = ''
         last = None
-        for _ in range(max_fix + 1):
+        for attempt in range(max_fix + 1):
             res = self._call_phase(
                 PROFILE_PMT, ProfileBundle, 'profile',
                 input_fingerprint=md5(digest[:4096]),
@@ -142,6 +147,9 @@ class GalAgent:
                 chapters_text=chapters_text, val_name=val_name or '（由你定案）',
                 style=style or '（由你定案）', episode_count=episode_count,
                 repair=repair,
+                # 仅首轮读缓存；校验回填轮次强制重调 LLM，避免反复读回
+                # 已知未通过校验的旧缓存。
+                use_cache=(attempt == 0),
             )
             last = self._validate_profile(res)
             if last.valid:
@@ -272,7 +280,7 @@ class GalAgent:
         is_last = chapter_no == episode_count
         repair = ''
         last = None
-        for _ in range(max_fix + 1):
+        for attempt in range(max_fix + 1):
             res = self._call_phase(
                 SCRIPT_PMT, GalChapter, f'script_ch{chapter_no}',
                 input_fingerprint=input_fingerprint,
@@ -281,6 +289,9 @@ class GalAgent:
                 allow_branch='是' if allow_branch else '否',
                 previous_tail=previous_tail or '（无，这是首章）',
                 chapter_text=chapter_text, repair=repair,
+                # 仅首轮读缓存；校验回填轮次强制重调 LLM，避免反复读回
+                # 已知未通过校验的旧缓存导致日志刷屏/卡住。
+                use_cache=(attempt == 0),
             )
             last = self._validate_script(
                 res, profile, is_last, allow_branch, episode_count)
