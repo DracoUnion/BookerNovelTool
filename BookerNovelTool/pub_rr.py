@@ -334,7 +334,11 @@ class PubRrOrchestrator:
         if self.args.dry_run:
             logger.info('[dry-run] 跳过实际提交')
             return
-        self.client.post(post_url, data=list(fields.items()))
+        r = self.client.post(post_url, data=list(fields.items()))
+        # 成功后通常回到章节列表/编辑页并出现成功提示；失败则回到表单并带验证错误
+        if 'chapterEditor' in r.text and 'validation-summary-errors' in r.text:
+            raise RuntimeError(f'第 {ch.no} 章发布被服务端拒绝（验证错误），url={r.url}')
+        logger.info('第 %d 章提交完成（%s）', ch.no, r.url)
 
 
 # ── 主流程 ──────────────────────────────────────────────
