@@ -1,3 +1,4 @@
+import os
 from os import path
 import json
 import logging
@@ -9,12 +10,14 @@ import json_repair as json_repair
 from ebooklib import epub
 from pyquery import PyQuery
 from tqdm import tqdm
+from pydantic import parse_obj_as
 
 from .novel_anls_models import (
     BookAnalysisReport, BookMeta, Chapter, ChapterSummary,
     TrainingDatasetMeta,
     MODULE_CLASS_MAP,
 )
+from .util import read_text, write_text, json_dump_model
 
 logging.basicConfig(
     level=logging.INFO, 
@@ -92,6 +95,9 @@ class BookAnalyzerOrchestrator:
     def __init__(self, args):
         self.args = args
         self.epub_path = args.fname
+        self.book_dir = path.dirname(self.epub_path)
+        self.book_name = path.splitext(path.basename(self.epub_path))[0]
+        self.cache_dir = path.join(self.book_dir, f"{self.book_name}_anls")
         self.book_meta = BookMeta(
             book_title=getattr(args, 'book_title', None),
             author=getattr(args, 'author', None),
@@ -106,12 +112,39 @@ class BookAnalyzerOrchestrator:
         self.report: Dict[str, Any] = {}
 
     def _scan_single_chapter(self, chapter: Chapter) -> ChapterSummary:
-        """单章扫描任务（供线程池调用）。"""
-        return chapter.index, self.agent.scan_chapter(
+        """单章扫描任务（供线程池调用）。优先使用缓存，缓存未命中时调用 LLM。"""
+        cached = self._load_cached_summary(chapter.index)
+        if cached is not None:
+            logger.info(f"♻️ 章节 {chapter.index} 使用缓存摘要，跳过 LLM 扫描")
+            return chapter.index, cached
+        summary = self.agent.scan_chapter(
             chapter_index=chapter.index,
             chapter_title=chapter.title,
             chapter_text=chapter.text,
         )
+        self._save_cached_summary(chapter.index, summary)
+        return chapter.index, summary
+
+    def _cache_file_path(self, chapter_index: int) -> str:
+        """章节摘要缓存文件路径：{缓存目录}/ch_{章号:04d}.json。"""
+        return path.join(self.cache_dir, f"ch_{chapter_index:04d}.json")
+
+    def _load_cached_summary(self, chapter_index: int) -> Optional[ChapterSummary]:
+        """从缓存目录读取章节摘要；缓存缺失或损坏时返回 None。"""
+        cache_file = self._cache_file_path(chapter_index)
+        if not path.isfile(cache_file):
+            return None
+        try:
+            data = json.loads(read_text(cache_file))
+            return parse_obj_as(ChapterSummary, data)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"⚠️ 章节 {chapter_index} 缓存损坏，将重新扫描: {error}")
+            return None
+
+    def _save_cached_summary(self, chapter_index: int, summary: ChapterSummary) -> None:
+        """将章节摘要写入缓存目录。"""
+        os.makedirs(self.cache_dir, exist_ok=True)
+        write_text(self._cache_file_path(chapter_index), json_dump_model(summary))
 
     def _run_stage1(self) -> None:
         """执行阶段一：并行扫描所有章节。"""
@@ -256,9 +289,7 @@ class BookAnalyzerOrchestrator:
         if not self.epub_path.endswith('.epub'):
             logger.fatal('请提供 EPUB 文件')
             return
-        output_path = self.epub_path[:-5] + '_book_anls.json' \
-            if self.epub_path.endswith('.epub') \
-            else self.epub_path + '_book_anls.json'
+        output_path = path.join(self.book_dir, f"{self.book_name}.json")
         if path.isfile(output_path):
             logger.warn('EPUb 已处理')
             return
